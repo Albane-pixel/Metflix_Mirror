@@ -1,16 +1,20 @@
 {
   "name": "metflix",
   "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/server"
+  ],
   "description": "Metflix - Media center de salon extensible piloté depuis smartphone",
   "main": "dist-electron/main.js",
 "scripts": {
     "dev": "vite",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && npm run typecheck -w @metflix/server",
     "test": "vitest run",
-    "build": "tsc && mkdir -p dist",
+    "build": "tsc && mkdir -p dist && npm run build -w @metflix/server",
     "dist:linux": "npm run build && electron-builder --config electron-builder.yml --linux --publish never"
-  },
+},
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Albane-pixel/Metflix_Mirror.git"
