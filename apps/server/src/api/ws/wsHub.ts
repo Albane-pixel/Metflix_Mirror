@@ -1,0 +1,35 @@
+import { WebSocketServer } from "ws";
+import type { Server } from "node:http";
+
+export function initializeWebSocketServer(server: Server): WebSocketServer {
+    const wss = new WebSocketServer({
+        server,
+        path: "/ws"
+    });
+
+    wss.on("connection", (socket) => {
+        console.log("WebSocket client connected");
+
+        socket.on("message", (data) => {
+            const message = data.toString();
+
+            console.log("Message received:", message);
+
+            socket.send(message);
+        });
+
+        socket.on("close", () => {
+            console.log("WebSocket client disconnected");
+        });
+
+        socket.on("error", (error) => {
+            console.error("WebSocket client error:", error);
+        });
+    });
+
+    wss.on("error", (error) => {
+        console.error("WebSocket server error:", error);
+    });
+
+    return wss;
+}
