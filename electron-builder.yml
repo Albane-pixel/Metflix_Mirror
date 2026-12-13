@@ -4,23 +4,25 @@ copyright: Copyright © 2026 Metflix
 
 directories:
   output: release
-  buildResources: build
+  buildResources: apps/desktop/resources
 
 files:
-  - dist/**/*
+  - apps/desktop/dist/**/*
   - dist-electron/**/*
   - package.json
+  - apps/desktop/package.json
 
 linux:
   target:
     - deb
     - AppImage
   category: AudioVideo
-  maintainer: Equipe Metflix <contact@metflix.local>
-  synopsis: Media center de salon extensible piloté depuis smartphone
+  desktopName: Metflix
+  maintainer: Metflix Team <contact@metflix.local>
+  synopsis: Extensible living-room media center controlled from a smartphone
   description: >
-    Application media center de salon avec gestion de médiathèque locale et SMB,
-    lecture via mpv, système d'extensions isolées et télécommande web.
+    Living-room media center application with server catalog sync, local offline cache,
+    mpv playback, isolated extensions, and web remote control.
 
 deb:
   depends:
