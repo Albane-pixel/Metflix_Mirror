@@ -1,4 +1,5 @@
 import type { CatalogResponse, LibraryState, MediaItem } from '@metflix/shared';
+import type { CatalogCacheStore } from './catalogCache';
 
 export interface CatalogDiff {
   added: MediaItem[];
@@ -34,6 +35,7 @@ export function computeCatalogDiff(
 
 export class CatalogSyncService {
   private serverUrl: string;
+  private readonly cacheStore?: CatalogCacheStore;
   private state: LibraryState = {
     items: [],
     isOffline: false,
@@ -41,8 +43,12 @@ export class CatalogSyncService {
     catalogVersion: null,
   };
 
-  constructor(serverUrl = process.env.METFLIX_SERVER_URL ?? 'http://localhost:3000') {
+  constructor(
+    serverUrl = process.env.METFLIX_SERVER_URL ?? 'http://localhost:3000',
+    cacheStore?: CatalogCacheStore,
+  ) {
     this.serverUrl = serverUrl.replace(/\/+$/, '');
+    this.cacheStore = cacheStore;
   }
 
   setServerUrl(url: string): void {
@@ -63,6 +69,18 @@ export class CatalogSyncService {
       items,
       catalogVersion,
     };
+  }
+
+  async hydrateFromCache(): Promise<LibraryState | null> {
+    if (!this.cacheStore) {
+      return null;
+    }
+
+    const cached = await this.cacheStore.load();
+    if (cached) {
+      this.state = cached;
+    }
+    return cached;
   }
 
   async sync(): Promise<{ state: LibraryState; diff: CatalogDiff }> {
@@ -90,10 +108,15 @@ export class CatalogSyncService {
         catalogVersion: payload.version ?? null,
       };
 
+      if (this.cacheStore) {
+        await this.cacheStore.save(this.state);
+      }
+
       return { state: this.state, diff };
     } catch (error) {
+      const cached = this.state.items.length === 0 ? await this.hydrateFromCache() : null;
       this.state = {
-        ...this.state,
+        ...(cached ?? this.state),
         isOffline: true,
       };
       throw error;
