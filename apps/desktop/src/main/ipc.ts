@@ -1,12 +1,6 @@
 import { ipcMain } from 'electron';
 import type { LibraryState, PlayerState, RemoteCommandPayload } from '@metflix/shared';
-
-const defaultLibraryState: LibraryState = {
-  items: [],
-  isOffline: false,
-  lastSyncedAt: null,
-  catalogVersion: null,
-};
+import { CatalogSyncService } from '../services/catalogSync';
 
 const defaultPlayerState: PlayerState = {
   status: 'idle',
@@ -17,16 +11,24 @@ const defaultPlayerState: PlayerState = {
   volume: 100,
 };
 
-export function registerIpcHandlers(): void {
+export interface MainServices {
+  catalogSync: CatalogSyncService;
+}
+
+export function registerIpcHandlers(services?: MainServices): MainServices {
+  const catalogSync = services?.catalogSync ?? new CatalogSyncService();
+
   ipcMain.handle('metflix:library:get', async (): Promise<LibraryState> => {
-    return defaultLibraryState;
+    return catalogSync.getState();
   });
 
   ipcMain.handle('metflix:library:refresh', async (): Promise<LibraryState> => {
-    return {
-      ...defaultLibraryState,
-      lastSyncedAt: new Date().toISOString(),
-    };
+    try {
+      const { state } = await catalogSync.sync();
+      return state;
+    } catch {
+      return catalogSync.getState();
+    }
   });
 
   ipcMain.handle('metflix:player:get', async (): Promise<PlayerState> => {
@@ -35,8 +37,10 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'metflix:command:send',
-    async (_event, _payload: RemoteCommandPayload): Promise<void> => {
-      // Wired to player and navigation services in upcoming sub-issues
+    async (_event, payload: RemoteCommandPayload): Promise<void> => {
+      void payload.command;
     },
   );
+
+  return { catalogSync };
 }
