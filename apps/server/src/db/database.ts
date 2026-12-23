@@ -1,12 +1,13 @@
 /**
- * Initialise la base de données SQLite, gère sa connexion
- * et la rend accessible aux autres modules du backend.
+ * Initialise la base de données SQLite, applique les migrations,
+ * gère sa connexion et la rend accessible aux autres modules.
  */
 
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { config } from "../config.js";
+import { runMigrations } from "./migrations.js";
 
 let database: DatabaseSync | undefined;
 
@@ -23,6 +24,9 @@ export function initializeDatabase(): DatabaseSync {
 
     try {
         connection.exec("PRAGMA foreign_keys = ON;");
+
+        // Apply pending migrations
+        runMigrations(connection);
     } catch (error) {
         connection.close();
         throw error;
