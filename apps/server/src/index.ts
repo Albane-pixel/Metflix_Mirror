@@ -1,9 +1,13 @@
+/**
+ * Point d'entrée du backend.
+ * Initialise les serveurs HTTP et WebSocket, gère leur démarrage,
+ * leurs erreurs et leur arrêt propre.
+ */
+
+import { config } from "./config.js";
 import { createServer } from "node:http";
 import app from "./app.js";
 import { initializeWebSocketServer } from "./api/ws/wsHub.js";
-
-const PORT = 3001;
-const HOST = "127.0.0.1";
 
 const server = createServer(app);
 const wss = initializeWebSocketServer(server);
@@ -11,7 +15,7 @@ const wss = initializeWebSocketServer(server);
 // Handle server errors
 server.on("error", (error: NodeJS.ErrnoException) => {
     if (error.code === "EADDRINUSE") {
-        console.error(`Port ${PORT} is already in use`);
+        console.error(`Port ${config.port} is already in use`);
     } else {
         console.error("Server error:", error);
     }
@@ -20,9 +24,9 @@ server.on("error", (error: NodeJS.ErrnoException) => {
 });
 
 // Start the HTTP server
-server.listen(PORT, HOST, () => {
-    console.log(`HTTP server running at http://${HOST}:${PORT}`);
-    console.log(`WebSocket server running at ws://${HOST}:${PORT}/ws`);
+server.listen(config.port, config.host, () => {
+    console.log(`HTTP server running at http://${config.host}:${config.port}`);
+    console.log(`WebSocket server running at ws://${config.host}:${config.port}${config.wsPath}`);
 });
 
 // Graceful shutdown
@@ -40,7 +44,7 @@ function shutdown(): void {
     const timeout = setTimeout(() => {
         console.error("Shutdown timeout exceeded");
         process.exit(1);
-    }, 5000);
+    }, config.shutdownTimeout);
 
     wss.close(() => {
         console.log("WebSocket server stopped");

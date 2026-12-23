@@ -1,10 +1,16 @@
+/**
+ * Initialise le serveur WebSocket et gère les connexions,
+ * les échanges de messages, les déconnexions et les erreurs.
+ */
+
 import { WebSocketServer } from "ws";
 import type { Server } from "node:http";
+import { config } from "../../config.js";
 
 export function initializeWebSocketServer(server: Server): WebSocketServer {
     const wss = new WebSocketServer({
         server,
-        path: "/ws"
+        path: config.wsPath
     });
 
     wss.on("connection", (socket) => {
