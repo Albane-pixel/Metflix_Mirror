@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import app from "./app.js";
 import { initializeWebSocketServer } from "./api/ws/wsHub.js";
 
-const PORT = 8080;
+const PORT = 3001;
 const HOST = "127.0.0.1";
 
 const server = createServer(app);
