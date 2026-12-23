@@ -1,13 +1,22 @@
 /**
  * Point d'entrée du backend.
- * Initialise les serveurs HTTP et WebSocket, gère leur démarrage,
- * leurs erreurs et leur arrêt propre.
+ * Initialise la base de données et les serveurs HTTP et WebSocket,
+ * puis gère leur démarrage, leurs erreurs et leur arrêt propre.
  */
 
 import { config } from "./config.js";
 import { createServer } from "node:http";
 import app from "./app.js";
 import { initializeWebSocketServer } from "./api/ws/wsHub.js";
+import { initializeDatabase, closeDatabase } from "./db/database.js";
+
+// Initialize the database
+try {
+    initializeDatabase();
+} catch (error) {
+    console.error("Database initialization failed:", error);
+    process.exit(1);
+}
 
 const server = createServer(app);
 const wss = initializeWebSocketServer(server);
@@ -20,6 +29,7 @@ server.on("error", (error: NodeJS.ErrnoException) => {
         console.error("Server error:", error);
     }
 
+    closeDatabase();
     process.exit(1);
 });
 
@@ -58,7 +68,14 @@ function shutdown(): void {
             }
 
             console.log("HTTP server stopped");
-            process.exitCode = 0;
+
+            try {
+                closeDatabase();
+                process.exitCode = 0;
+            } catch (error) {
+                console.error("Database shutdown error:", error);
+                process.exitCode = 1;
+            }
         });
     });
 
