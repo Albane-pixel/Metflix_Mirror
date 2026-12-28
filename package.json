@@ -7,14 +7,15 @@
   ],
   "description": "Metflix - Media center de salon extensible piloté depuis smartphone",
   "main": "dist-electron/main.js",
-"scripts": {
+  "scripts": {
     "dev": "vite",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit && npm run typecheck -w @metflix/server",
     "test": "vitest run",
     "build": "tsc && mkdir -p dist && npm run build -w @metflix/server",
-    "dist:linux": "npm run build && electron-builder --config electron-builder.yml --linux --publish never"
-},
+    "dist:linux": "npm run build && electron-builder --config electron-builder.yml --linux --publish never",
+    "postinstall": "patch-package"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Albane-pixel/Metflix_Mirror.git"
@@ -33,6 +34,7 @@
   },
   "homepage": "https://github.com/Albane-pixel/Metflix_Mirror#readme",
   "dependencies": {
+    "patch-package": "^8.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
