@@ -10,7 +10,8 @@ import {
     createSource,
     getSourceById,
     getSourceByLocation,
-    getAllSources
+    getAllSources,
+    updateSourceStatus
 } from "../db/sourceRepository.js";
 
 import {
@@ -157,4 +158,47 @@ export function getSmbSourceConnectionOptions(
         port: location.port,
         ...credentials
     };
+}
+
+export async function updateSmbSourceCredentials(
+    sourceId: number,
+    credentials: SmbCredentials,
+    keyPath?: string
+) {
+    const source = getSourceById(sourceId);
+
+    if (!source || source.type !== "smb") {
+        throw new Error("SMB source not found");
+    }
+
+    const location = parseSmbLocation(source.location);
+
+    // Check the new credentials before replacing the old ones
+    await listSmbDirectory(
+        {
+            host: location.host,
+            port: location.port,
+            ...credentials
+        },
+        location.path
+    );
+
+    const db = getDatabase();
+
+    db.exec("BEGIN IMMEDIATE");
+
+    try {
+        saveSourceCredentials(sourceId, credentials, keyPath);
+
+        updateSourceStatus(sourceId, "available");
+
+        const updatedSource = getSourceById(sourceId);
+
+        db.exec("COMMIT");
+
+        return updatedSource;
+    } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+    }
 }
