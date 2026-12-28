@@ -11,7 +11,7 @@ import { ScanError } from "../../library/scanErrors.js";
 import { getAllSources } from "../../db/sourceRepository.js";
 
 import {
-    recognizeMoviesForSource
+    recognizeMediaForSource
 } from "../../library/recognizer.js";
 
 const router = Router();
@@ -26,7 +26,7 @@ const SCAN_ERROR_STATUS = {
 
 function recognizeAfterScan(sourceId: number) {
     try {
-        const recognition = recognizeMoviesForSource(sourceId);
+        const recognition = recognizeMediaForSource(sourceId);
 
         return {
             status: recognition.failed > 0

@@ -1,14 +1,20 @@
 /**
- * Reconnaît les médias à partir des informations de leurs fichiers.
- * Identifie les titres et les années des films, enregistre les médias
- * reconnus dans SQLite et les associe aux fichiers correspondants.
+ * Reconnaît les films, séries et épisodes à partir des noms de fichiers.
+ * Enregistre les médias reconnus dans SQLite, construit la hiérarchie
+ * des séries et associe les médias aux fichiers correspondants.
  */
 
 import { basename, extname } from "node:path";
 
 import { getDatabase } from "../db/database.js";
 import { createMedia } from "../db/mediaRepository.js";
-import { findMovieId } from "../db/mediaRecognitionRepository.js";
+
+import {
+    findMovieId,
+    findSeriesId,
+    findSeasonId,
+    findEpisodeId
+} from "../db/mediaRecognitionRepository.js";
 
 import {
     getMediaFileById,
@@ -23,7 +29,10 @@ const VIDEO_EXTENSIONS = new Set([
 ]);
 
 const EPISODE_PATTERN =
-    /\b(?:s\d{1,3}[\s-]*e\d{1,4}|\d{1,3}x\d{1,4})(?!\d)/i;
+    /\b(?:s(\d{1,3})[\s-]*e(\d{1,4})|(\d{1,3})\s*x\s*(\d{1,4}))(?!\d)/i;
+
+const MULTI_EPISODE_SUFFIX =
+    /^(?:[\s-]*[ex]\d{1,4}(?!\d)|\s*-\s*\d{1,4}(?=$|[\s)\]]))/i;
 
 const TECHNICAL_SUFFIX =
     /[\s([]+(?:\d{3,4}p|[248]k|blu[ -]?ray|b[dr]rip|web[ -]?(?:dl|rip)|hdtv|dvdrip|x26[45]|h[ ]?26[45]|hevc|av1|remux|hdr10\+?|hdr)(?=$|[\s)\]])/i;
@@ -34,6 +43,13 @@ const RELEASE_SUFFIX =
 export interface MovieRecognitionResult {
     title: string;
     releaseYear: number | null;
+}
+
+export interface TvEpisodeRecognitionResult {
+    seriesTitle: string;
+    releaseYear: number | null;
+    seasonNumber: number;
+    episodeNumber: number;
 }
 
 export interface RecognitionSummary {
@@ -51,29 +67,29 @@ function cleanTitle(value: string): string {
         .normalize("NFC");
 }
 
-// Recognize a movie from its filename
-export function recognizeMovie(
-    filePath: string
-): MovieRecognitionResult | null {
+function normalizeFilename(filePath: string): string | null {
     const extension = extname(filePath);
 
     if (!VIDEO_EXTENSIONS.has(extension.toLowerCase())) {
         return null;
     }
 
-    const filename = basename(filePath, extension);
-
-    const normalized = filename
+    return basename(filePath, extension)
         .replace(/[._]+/g, " ")
         .replace(/\s+/g, " ")
         .trim();
+}
 
-    // TV episodes are handled by a separate recognizer
-    if (EPISODE_PATTERN.test(normalized)) {
+// Recognize a movie from its filename
+export function recognizeMovie(
+    filePath: string
+): MovieRecognitionResult | null {
+    const normalized = normalizeFilename(filePath);
+
+    if (!normalized || EPISODE_PATTERN.test(normalized)) {
         return null;
     }
 
-    // Remove technical information such as 1080p or BluRay
     const suffixIndex = normalized.search(TECHNICAL_SUFFIX);
 
     const candidate = suffixIndex >= 0
@@ -134,7 +150,6 @@ export function recognizeMovie(
         return result;
     }
 
-    // A movie can also be recognized without a release year
     const title = cleanTitle(candidate);
 
     if (!title || !/[\p{L}\p{N}]/u.test(title)) {
@@ -147,45 +162,96 @@ export function recognizeMovie(
     };
 }
 
-// Recognize and associate a movie file
-export function recognizeMovieFile(
-    fileId: number
-): number | null {
-    const file = getMediaFileById(fileId);
+// Recognize a TV episode from its filename
+export function recognizeTvEpisode(
+    filePath: string
+): TvEpisodeRecognitionResult | null {
+    const normalized = normalizeFilename(filePath);
 
-    if (!file) {
-        throw new Error("Media file not found");
-    }
-
-    // Preserve an existing media association
-    if (file.mediaId !== null) {
+    if (!normalized) {
         return null;
     }
 
-    const movie = recognizeMovie(file.relativePath);
+    const match = EPISODE_PATTERN.exec(normalized);
 
-    if (!movie) {
+    if (!match) {
         return null;
     }
 
+    const seasonNumber = Number(match[1] ?? match[3]);
+    const episodeNumber = Number(match[2] ?? match[4]);
+
+    if (
+        !Number.isSafeInteger(seasonNumber) ||
+        !Number.isSafeInteger(episodeNumber) ||
+        seasonNumber < 0 ||
+        episodeNumber < 0
+    ) {
+        return null;
+    }
+
+    const tail = normalized.slice(
+        match.index + match[0].length
+    );
+
+    // A media file currently supports only one episode association
+    if (
+        MULTI_EPISODE_SUFFIX.test(tail) ||
+        EPISODE_PATTERN.test(tail)
+    ) {
+        return null;
+    }
+
+    let seriesTitle = cleanTitle(
+        normalized.slice(0, match.index)
+    );
+
+    if (!seriesTitle) {
+        return null;
+    }
+
+    let releaseYear: number | null = null;
+
+    const yearMatch =
+        /(?<![\p{L}\p{N}])((?:18|19|20)\d{2})\s*[)\]]?$/u
+            .exec(seriesTitle);
+
+    if (yearMatch) {
+        const year = Number(yearMatch[1]);
+
+        const titleWithoutYear = cleanTitle(
+            seriesTitle.slice(0, yearMatch.index)
+        );
+
+        if (
+            titleWithoutYear &&
+            year >= 1888 &&
+            year <= new Date().getFullYear() + 1
+        ) {
+            seriesTitle = titleWithoutYear;
+            releaseYear = year;
+        }
+    }
+
+    return {
+        seriesTitle,
+        releaseYear,
+        seasonNumber,
+        episodeNumber
+    };
+}
+
+// Associate a recognized media item with a file atomically
+function associateRecognizedFile(
+    fileId: number,
+    resolveMediaId: () => number
+): number {
     const db = getDatabase();
 
     db.exec("BEGIN IMMEDIATE");
 
     try {
-        let mediaId = movie.releaseYear !== null
-            ? findMovieId(movie.title, movie.releaseYear)
-            : null;
-
-        if (mediaId === null) {
-            mediaId = createMedia({
-                type: "movie",
-                title: movie.title,
-                ...(movie.releaseYear !== null
-                    ? { releaseYear: movie.releaseYear }
-                    : {})
-            });
-        }
+        const mediaId = resolveMediaId();
 
         associateMediaFile(fileId, mediaId);
 
@@ -202,9 +268,120 @@ export function recognizeMovieFile(
     }
 }
 
-// Recognize unassociated movie files from a media source
-export function recognizeMoviesForSource(
-    sourceId: number
+// Recognize and associate a movie file
+export function recognizeMovieFile(
+    fileId: number
+): number | null {
+    const file = getMediaFileById(fileId);
+
+    if (!file) {
+        throw new Error("Media file not found");
+    }
+
+    if (file.mediaId !== null) {
+        return null;
+    }
+
+    const movie = recognizeMovie(file.relativePath);
+
+    if (!movie) {
+        return null;
+    }
+
+    return associateRecognizedFile(fileId, () => {
+        let mediaId = movie.releaseYear !== null
+            ? findMovieId(movie.title, movie.releaseYear)
+            : null;
+
+        if (mediaId === null) {
+            mediaId = createMedia({
+                type: "movie",
+                title: movie.title,
+                ...(movie.releaseYear !== null
+                    ? { releaseYear: movie.releaseYear }
+                    : {})
+            });
+        }
+
+        return mediaId;
+    });
+}
+
+// Recognize and associate a TV episode file
+export function recognizeTvEpisodeFile(
+    fileId: number
+): number | null {
+    const file = getMediaFileById(fileId);
+
+    if (!file) {
+        throw new Error("Media file not found");
+    }
+
+    if (file.mediaId !== null) {
+        return null;
+    }
+
+    const episode = recognizeTvEpisode(file.relativePath);
+
+    if (!episode) {
+        return null;
+    }
+
+    return associateRecognizedFile(fileId, () => {
+        // Find or create the TV series
+        let seriesId = findSeriesId(
+            episode.seriesTitle,
+            episode.releaseYear
+        );
+
+        if (seriesId === null) {
+            seriesId = createMedia({
+                type: "series",
+                title: episode.seriesTitle,
+                ...(episode.releaseYear !== null
+                    ? { releaseYear: episode.releaseYear }
+                    : {})
+            });
+        }
+
+        // Find or create the season
+        let seasonId = findSeasonId(
+            seriesId,
+            episode.seasonNumber
+        );
+
+        if (seasonId === null) {
+            seasonId = createMedia({
+                type: "season",
+                title: `Season ${episode.seasonNumber}`,
+                parentId: seriesId,
+                sequenceNumber: episode.seasonNumber
+            });
+        }
+
+        // Find or create the episode
+        let episodeId = findEpisodeId(
+            seasonId,
+            episode.episodeNumber
+        );
+
+        if (episodeId === null) {
+            episodeId = createMedia({
+                type: "episode",
+                title: `Episode ${episode.episodeNumber}`,
+                parentId: seasonId,
+                sequenceNumber: episode.episodeNumber
+            });
+        }
+
+        return episodeId;
+    });
+}
+
+// Recognize unassociated media files from a source
+function recognizeFilesForSource(
+    sourceId: number,
+    recognizeFile: (fileId: number) => number | null
 ): RecognitionSummary {
     const files = getMediaFilesBySource(sourceId);
 
@@ -223,7 +400,7 @@ export function recognizeMoviesForSource(
         }
 
         try {
-            const mediaId = recognizeMovieFile(file.id);
+            const mediaId = recognizeFile(file.id);
 
             if (mediaId === null) {
                 summary.skipped++;
@@ -236,7 +413,7 @@ export function recognizeMoviesForSource(
             summary.failed++;
 
             console.error(
-                `Movie recognition failed for file ${file.id}`
+                `Media recognition failed for file ${file.id}`
             );
         }
     }
@@ -244,4 +421,36 @@ export function recognizeMoviesForSource(
     summary.mediaIds = [...mediaIds];
 
     return summary;
+}
+
+// Recognize only movies from a source
+export function recognizeMoviesForSource(
+    sourceId: number
+): RecognitionSummary {
+    return recognizeFilesForSource(
+        sourceId,
+        recognizeMovieFile
+    );
+}
+
+// Recognize only TV episodes from a source
+export function recognizeTvEpisodesForSource(
+    sourceId: number
+): RecognitionSummary {
+    return recognizeFilesForSource(
+        sourceId,
+        recognizeTvEpisodeFile
+    );
+}
+
+// Recognize all supported media types from a source
+export function recognizeMediaForSource(
+    sourceId: number
+): RecognitionSummary {
+    return recognizeFilesForSource(
+        sourceId,
+        fileId =>
+            recognizeTvEpisodeFile(fileId) ??
+            recognizeMovieFile(fileId)
+    );
 }
