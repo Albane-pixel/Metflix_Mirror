@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [dev, main]
   push:
-    branches: [dev]
+    branches: [dev, feat/epic-172-shared-cicd]
 
 jobs:
   quality-and-test:
@@ -12,26 +12,26 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Récupération du code
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v5
 
-      - name: Installation de Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
 
-      - name: Installation des dépendances
+      - name: Install dependencies
         run: npm ci
 
-      - name: Vérification du Linter (ESLint)
+      - name: Run linter
         run: npm run lint
 
-      - name: Vérification des types TypeScript
+      - name: Run typecheck
         run: npm run typecheck
 
-      - name: Exécution des tests (Media Center, Extensions, Télécommande)
+      - name: Run tests
         run: npm test
 
-      - name: Build de vérification (React + Electron)
+      - name: Run build check
         run: npm run build
