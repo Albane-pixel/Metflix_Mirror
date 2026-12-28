@@ -7,6 +7,7 @@ import express from "express";
 
 import healthRoutes from "./api/routes/healthRoutes.js";
 import sourceRoutes from "./api/routes/sourceRoutes.js";
+import scanRoutes from "./api/routes/scanRoutes.js";
 
 import {
     notFoundHandler,
@@ -20,6 +21,7 @@ app.use(express.json());
 // Routes
 app.use(healthRoutes);
 app.use("/api/sources", sourceRoutes);
+app.use("/api/sources", scanRoutes);
 
 // Error handling
 app.use(notFoundHandler);

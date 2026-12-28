@@ -1,15 +1,25 @@
 /**
- * Analyse les sources multimédias locales et SMB, détecte
- * les fichiers vidéo et audio et enregistre leurs informations
- * dans la base de données.
+ * Analyse les sources multimédias locales et SMB.
+ * Détecte les fichiers ajoutés, modifiés et supprimés, puis
+ * synchronise leurs informations avec la base de données.
+ * Protège les données existantes en cas de scan incomplet ou d'erreur.
  */
 
 import { readdir, lstat } from "node:fs/promises";
 import { join, relative, extname, posix } from "node:path";
 
 import { getDatabase } from "../db/database.js";
-import { getSourceById } from "../db/sourceRepository.js";
-import { upsertMediaFile } from "../db/mediaFileRepository.js";
+
+import {
+    getSourceById,
+    updateSourceStatus
+} from "../db/sourceRepository.js";
+
+import {
+    upsertMediaFile,
+    getMediaFilesBySource,
+    deleteMediaFile
+} from "../db/mediaFileRepository.js";
 
 import { withSmbClient } from "./smbClient.js";
 import type { SmbConnectionOptions } from "./smbClient.js";
@@ -18,6 +28,8 @@ import {
     getSmbSourceConnectionOptions,
     parseSmbLocation
 } from "./smbSources.js";
+
+import { ScanError } from "./scanErrors.js";
 
 const VIDEO_EXTENSIONS = new Set([
     ".mp4",
@@ -37,6 +49,8 @@ const AUDIO_EXTENSIONS = new Set([
 
 const MAX_SMB_SCAN_DEPTH = 64;
 
+const activeScans = new Set<number>();
+
 export interface ScannedMediaFile {
     relativePath: string;
     sizeBytes: number;
@@ -46,6 +60,15 @@ export interface ScannedMediaFile {
 export interface ScanResult {
     sourceId: number;
     filesDetected: number;
+    filesAdded: number;
+    filesModified: number;
+    filesRemoved: number;
+    filesUnchanged: number;
+    changedFileIds: number[];
+}
+
+export interface ScanOptions {
+    confirmEmptySource?: boolean;
 }
 
 export function isSupportedMediaFile(filename: string): boolean {
@@ -61,7 +84,19 @@ export async function scanLocalDirectory(
 ): Promise<ScannedMediaFile[]> {
     const files: ScannedMediaFile[] = [];
 
+    const rootBefore = await lstat(rootPath);
+
+    if (!rootBefore.isDirectory()) {
+        throw new Error("Invalid local source directory");
+    }
+
     async function scanDirectory(directory: string): Promise<void> {
+        const directoryStats = await lstat(directory);
+
+        if (!directoryStats.isDirectory()) {
+            throw new Error("Source directory changed during scan");
+        }
+
         const entries = await readdir(directory, {
             withFileTypes: true
         });
@@ -101,6 +136,16 @@ export async function scanLocalDirectory(
 
     await scanDirectory(rootPath);
 
+    const rootAfter = await lstat(rootPath);
+
+    if (
+        !rootAfter.isDirectory() ||
+        rootBefore.dev !== rootAfter.dev ||
+        rootBefore.ino !== rootAfter.ino
+    ) {
+        throw new Error("Source changed during scan");
+    }
+
     return files;
 }
 
@@ -126,6 +171,14 @@ export async function scanSmbDirectory(
             });
 
             for (const entry of entries) {
+                if (entry.name === "." || entry.name === "..") {
+                    continue;
+                }
+
+                if (!entry.name || /[/\\\0]/.test(entry.name)) {
+                    throw new Error("Invalid SMB directory entry");
+                }
+
                 const fullPath = posix.join(directory, entry.name);
 
                 const relativePath = posix.join(
@@ -169,54 +222,167 @@ export async function scanSmbDirectory(
     });
 }
 
-// Scan a media source and save its files
+// Scan and synchronize a media source
 export async function scanSource(
     sourceId: number,
-    keyPath?: string
+    keyPath?: string,
+    options: ScanOptions = {}
 ): Promise<ScanResult> {
-    const source = getSourceById(sourceId);
-
-    if (!source) {
-        throw new Error("Source not found");
-    }
-
-    let files: ScannedMediaFile[];
-
-    if (source.type === "local") {
-        files = await scanLocalDirectory(source.location);
-    } else {
-        const options = getSmbSourceConnectionOptions(
-            sourceId,
-            keyPath
+    if (activeScans.has(sourceId)) {
+        throw new ScanError(
+            "SCAN_IN_PROGRESS",
+            "Source scan already in progress"
         );
-
-        const location = parseSmbLocation(source.location);
-
-        files = await scanSmbDirectory(options, location.path);
     }
 
-    const db = getDatabase();
-
-    db.exec("BEGIN IMMEDIATE");
+    activeScans.add(sourceId);
 
     try {
-        for (const file of files) {
-            upsertMediaFile({
-                sourceId,
-                relativePath: file.relativePath,
-                sizeBytes: file.sizeBytes,
-                modifiedAtMs: file.modifiedAtMs
-            });
+        const source = getSourceById(sourceId);
+
+        if (!source) {
+            throw new ScanError(
+                "SOURCE_NOT_FOUND",
+                "Source not found"
+            );
         }
 
-        db.exec("COMMIT");
-    } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-    }
+        let files: ScannedMediaFile[];
 
-    return {
-        sourceId,
-        filesDetected: files.length
-    };
+        // Complete discovery before modifying the database
+        try {
+            if (source.type === "local") {
+                files = await scanLocalDirectory(source.location);
+            } else {
+                const connection = getSmbSourceConnectionOptions(
+                    sourceId,
+                    keyPath
+                );
+
+                const location = parseSmbLocation(source.location);
+
+                files = await scanSmbDirectory(
+                    connection,
+                    location.path
+                );
+            }
+        } catch {
+            throw new ScanError(
+                "SCAN_INCOMPLETE",
+                "Unable to complete source scan. Existing files were retained."
+            );
+        }
+
+        const db = getDatabase();
+
+        const result: ScanResult = {
+            sourceId,
+            filesDetected: files.length,
+            filesAdded: 0,
+            filesModified: 0,
+            filesRemoved: 0,
+            filesUnchanged: 0,
+            changedFileIds: []
+        };
+
+        db.exec("BEGIN IMMEDIATE");
+
+        try {
+            if (!getSourceById(sourceId)) {
+                throw new ScanError(
+                    "SOURCE_NOT_FOUND",
+                    "Source no longer exists"
+                );
+            }
+
+            const existingFiles = getMediaFilesBySource(sourceId);
+
+            // Protect against accidental removal of an entire source
+            if (
+                files.length === 0 &&
+                existingFiles.length > 0 &&
+                !options.confirmEmptySource
+            ) {
+                throw new ScanError(
+                    "EMPTY_SOURCE_CONFIRMATION_REQUIRED",
+                    "The source is now empty. Confirmation is required."
+                );
+            }
+
+            const existingByPath = new Map(
+                existingFiles.map(file => [
+                    file.relativePath,
+                    file
+                ])
+            );
+
+            const detectedPaths = new Set<string>();
+
+            for (const file of files) {
+                detectedPaths.add(file.relativePath);
+
+                const existing = existingByPath.get(file.relativePath);
+
+                if (!existing) {
+                    const fileId = upsertMediaFile({
+                        sourceId,
+                        ...file
+                    });
+
+                    result.filesAdded++;
+                    result.changedFileIds.push(fileId);
+                    continue;
+                }
+
+                if (
+                    existing.sizeBytes !== file.sizeBytes ||
+                    existing.modifiedAtMs !== file.modifiedAtMs
+                ) {
+                    const fileId = upsertMediaFile({
+                        sourceId,
+                        ...file
+                    });
+
+                    result.filesModified++;
+                    result.changedFileIds.push(fileId);
+                } else {
+                    result.filesUnchanged++;
+                }
+            }
+
+            for (const existing of existingFiles) {
+                if (!detectedPaths.has(existing.relativePath)) {
+                    deleteMediaFile(existing.id);
+
+                    result.filesRemoved++;
+                }
+            }
+
+            updateSourceStatus(sourceId, "available");
+
+            db.exec("COMMIT");
+        } catch (error) {
+            try {
+                db.exec("ROLLBACK");
+            } catch {
+                console.error("Scan rollback failed");
+            }
+
+            throw error;
+        }
+
+        return result;
+
+    } catch (error) {
+        if (error instanceof ScanError) {
+            throw error;
+        }
+
+        throw new ScanError(
+            "SCAN_PERSISTENCE_FAILED",
+            "Unable to save scan results"
+        );
+    } finally {
+        activeScans.delete(sourceId);
+    }
 }
