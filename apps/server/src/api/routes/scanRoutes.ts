@@ -1,6 +1,7 @@
 /**
  * Définit les endpoints REST permettant de déclencher
- * les scans initiaux et incrémentaux des sources multimédias.
+ * les scans initiaux et incrémentaux des sources multimédias,
+ * suivis de la reconnaissance des médias détectés.
  */
 
 import { Router } from "express";
@@ -8,6 +9,10 @@ import { Router } from "express";
 import { scanSource } from "../../library/scanner.js";
 import { ScanError } from "../../library/scanErrors.js";
 import { getAllSources } from "../../db/sourceRepository.js";
+
+import {
+    recognizeMoviesForSource
+} from "../../library/recognizer.js";
 
 const router = Router();
 
@@ -18,6 +23,24 @@ const SCAN_ERROR_STATUS = {
     EMPTY_SOURCE_CONFIRMATION_REQUIRED: 409,
     SCAN_PERSISTENCE_FAILED: 500
 };
+
+function recognizeAfterScan(sourceId: number) {
+    try {
+        const recognition = recognizeMoviesForSource(sourceId);
+
+        return {
+            status: recognition.failed > 0
+                ? "partial"
+                : "completed",
+            ...recognition
+        };
+    } catch {
+        return {
+            status: "failed",
+            message: "Media recognition failed"
+        };
+    }
+}
 
 // Scan all media sources
 router.post("/scan", async (_req, res) => {
@@ -30,7 +53,8 @@ router.post("/scan", async (_req, res) => {
 
             results.push({
                 status: "completed",
-                ...result
+                ...result,
+                recognition: recognizeAfterScan(source.id)
             });
         } catch (error) {
             results.push({
@@ -95,7 +119,10 @@ router.post("/:id/scan", async (req, res, next) => {
             { confirmEmptySource }
         );
 
-        res.status(200).json(result);
+        res.status(200).json({
+            ...result,
+            recognition: recognizeAfterScan(id)
+        });
     } catch (error) {
         if (error instanceof ScanError) {
             res.status(SCAN_ERROR_STATUS[error.code]).json({
