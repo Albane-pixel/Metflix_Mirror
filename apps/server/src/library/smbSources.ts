@@ -1,17 +1,29 @@
 /**
  * Gère les sources multimédias accessibles via le protocole SMB.
- * Valide leurs adresses, vérifie leur accessibilité et enregistre
- * les sources réseau dans la base de données.
+ * Valide leurs adresses, vérifie leur accessibilité, enregistre
+ * les sources et assure la persistance sécurisée de leurs identifiants.
  */
+
+import { getDatabase } from "../db/database.js";
 
 import {
     createSource,
+    getSourceById,
     getSourceByLocation,
     getAllSources
 } from "../db/sourceRepository.js";
 
+import {
+    saveSourceCredentials,
+    getSourceCredentials
+} from "../db/sourceCredentialsRepository.js";
+
 import { listSmbDirectory } from "./smbClient.js";
-import type { SmbAuthentication } from "./smbClient.js";
+
+import type {
+    SmbAuthentication,
+    SmbConnectionOptions
+} from "./smbClient.js";
 
 export type SmbCredentials = SmbAuthentication;
 
@@ -71,7 +83,8 @@ export function parseSmbLocation(location: string) {
 export async function addSmbSource(
     name: string,
     location: string,
-    credentials: SmbCredentials
+    credentials: SmbCredentials,
+    keyPath?: string
 ) {
     const normalizedName = name.trim();
 
@@ -94,14 +107,54 @@ export async function addSmbSource(
         source.path
     );
 
-    return createSource({
-        name: normalizedName,
-        type: "smb",
-        location: source.location,
-        status: "available"
-    });
+    const db = getDatabase();
+
+    db.exec("BEGIN IMMEDIATE");
+
+    try {
+        const sourceId = createSource({
+            name: normalizedName,
+            type: "smb",
+            location: source.location,
+            status: "available"
+        });
+
+        saveSourceCredentials(sourceId, credentials, keyPath);
+
+        db.exec("COMMIT");
+
+        return sourceId;
+    } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+    }
 }
 
 export function getSmbSources() {
     return getAllSources().filter(source => source.type === "smb");
+}
+
+export function getSmbSourceConnectionOptions(
+    sourceId: number,
+    keyPath?: string
+): SmbConnectionOptions {
+    const source = getSourceById(sourceId);
+
+    if (!source || source.type !== "smb") {
+        throw new Error("SMB source not found");
+    }
+
+    const credentials = getSourceCredentials(sourceId, keyPath);
+
+    if (!credentials) {
+        throw new Error("SMB source authentication is not configured");
+    }
+
+    const location = parseSmbLocation(source.location);
+
+    return {
+        host: location.host,
+        port: location.port,
+        ...credentials
+    };
 }
