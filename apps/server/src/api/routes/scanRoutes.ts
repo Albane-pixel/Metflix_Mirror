@@ -1,7 +1,7 @@
 /**
  * Définit les endpoints REST permettant de déclencher
  * les scans initiaux et incrémentaux des sources multimédias,
- * suivis de la reconnaissance des médias détectés.
+ * suivis de la reconnaissance des films, séries et musiques.
  */
 
 import { Router } from "express";
@@ -11,8 +11,8 @@ import { ScanError } from "../../library/scanErrors.js";
 import { getAllSources } from "../../db/sourceRepository.js";
 
 import {
-    recognizeMediaForSource
-} from "../../library/recognizer.js";
+    recognizeSourceMedia
+} from "../../library/recognitionService.js";
 
 const router = Router();
 
@@ -24,9 +24,9 @@ const SCAN_ERROR_STATUS = {
     SCAN_PERSISTENCE_FAILED: 500
 };
 
-function recognizeAfterScan(sourceId: number) {
+async function recognizeAfterScan(sourceId: number) {
     try {
-        const recognition = recognizeMediaForSource(sourceId);
+        const recognition = await recognizeSourceMedia(sourceId);
 
         return {
             status: recognition.failed > 0
@@ -54,7 +54,7 @@ router.post("/scan", async (_req, res) => {
             results.push({
                 status: "completed",
                 ...result,
-                recognition: recognizeAfterScan(source.id)
+                recognition: await recognizeAfterScan(source.id)
             });
         } catch (error) {
             results.push({
@@ -121,7 +121,7 @@ router.post("/:id/scan", async (req, res, next) => {
 
         res.status(200).json({
             ...result,
-            recognition: recognizeAfterScan(id)
+            recognition: await recognizeAfterScan(id)
         });
     } catch (error) {
         if (error instanceof ScanError) {
