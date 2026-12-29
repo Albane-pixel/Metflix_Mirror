@@ -59,6 +59,7 @@ export interface MetadataConfig {
 export interface EnrichmentOptions {
     forceRefresh?: boolean;
     maxAgeMs?: number;
+    allowExternalRequests?: boolean;
 }
 
 export function getMetadataConfig(): MetadataConfig {
@@ -271,12 +272,29 @@ async function fetchExternalMetadata(
     }
 }
 
-// Retrieve metadata using the local cache when possible
-export async function enrichMedia(
+export interface EnrichmentResult {
+    status:
+        | "enriched"
+        | "cached"
+        | "stale"
+        | "not_found"
+        | "skipped"
+        | "superseded"
+        | "deferred";
+
+    metadata: ExternalMetadata | null;
+
+    providerError?: {
+        status: number | null;
+    };
+}
+
+// Enrich metadata and return the processing status
+export async function enrichMediaWithResult(
     mediaId: number,
     config: MetadataConfig = getMetadataConfig(),
     options: EnrichmentOptions = {}
-): Promise<ExternalMetadata | null> {
+): Promise<EnrichmentResult> {
     const media = getMediaById(mediaId);
 
     if (!media) {
@@ -284,7 +302,10 @@ export async function enrichMedia(
     }
 
     if (media.type === "track") {
-        return null;
+        return {
+            status: "skipped",
+            metadata: null
+        };
     }
 
     const cached = getCachedMetadata(mediaId);
@@ -300,14 +321,24 @@ export async function enrichMedia(
         throw new Error("Invalid metadata cache duration");
     }
 
-    // Reuse recent metadata without requesting the provider
     if (
         cached &&
         !options.forceRefresh &&
         cached.language === language &&
         Date.now() - cached.fetchedAtMs < maxAge
     ) {
-        return cached.metadata;
+        return {
+            status: "cached",
+            metadata: cached.metadata
+        };
+    }
+
+    // Stop sending requests to an unavailable provider
+    if (options.allowExternalRequests === false) {
+        return {
+            status: cached ? "stale" : "deferred",
+            metadata: cached?.metadata ?? null
+        };
     }
 
     const context = getEnrichmentContext(mediaId);
@@ -319,10 +350,13 @@ export async function enrichMedia(
 
     } catch (error) {
         if (context !== getEnrichmentContext(mediaId)) {
-            return getCachedMetadata(mediaId)?.metadata ?? null;
+            return {
+                status: "superseded",
+                metadata:
+                    getCachedMetadata(mediaId)?.metadata ?? null
+            };
         }
 
-        // Preserve cached metadata when a provider is unavailable
         if (
             cached &&
             (
@@ -334,23 +368,34 @@ export async function enrichMedia(
                 `Using cached metadata for media ${mediaId}`
             );
 
-            return cached.metadata;
+            return {
+                status: "stale",
+                metadata: cached.metadata,
+                providerError: {
+                    status: error.status
+                }
+            };
         }
 
         throw error;
     }
 
-    // Never overwrite a selection changed during enrichment
     if (context !== getEnrichmentContext(mediaId)) {
-        return getCachedMetadata(mediaId)?.metadata ?? null;
+        return {
+            status: "superseded",
+            metadata:
+                getCachedMetadata(mediaId)?.metadata ?? null
+        };
     }
 
     if (!metadata) {
-        // Do not remove existing metadata after an unsuccessful search
-        return cached?.metadata ?? null;
+        return {
+            status: cached ? "stale" : "not_found",
+            metadata: cached?.metadata ?? null
+        };
     }
 
-    // Preserve an existing album cover during a temporary outage
+    // Preserve cached album artwork during a temporary outage
     if (
         metadata.provider === "musicbrainz" &&
         metadata.coverArtStatus === "unavailable" &&
@@ -377,5 +422,23 @@ export async function enrichMedia(
         options.forceRefresh ?? false
     );
 
-    return metadata;
+    return {
+        status: "enriched",
+        metadata
+    };
+}
+
+// Preserve the existing enrichment API
+export async function enrichMedia(
+    mediaId: number,
+    config: MetadataConfig = getMetadataConfig(),
+    options: EnrichmentOptions = {}
+): Promise<ExternalMetadata | null> {
+    const result = await enrichMediaWithResult(
+        mediaId,
+        config,
+        options
+    );
+
+    return result.metadata;
 }

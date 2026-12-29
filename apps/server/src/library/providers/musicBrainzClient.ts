@@ -5,6 +5,7 @@
  */
 
 import { setTimeout as delay } from "node:timers/promises";
+import { requestWithRetry } from "./metadataHttpClient.js";
 
 const MUSICBRAINZ_API_URL = "https://musicbrainz.org/ws/2";
 const COVER_ART_API_URL = "https://coverartarchive.org";
@@ -142,41 +143,43 @@ export class MusicBrainzClient {
         this.userAgent = `Metflix/0.1.0 (${contactValue})`;
     }
 
-    // Send a rate-limited request to MusicBrainz
+    // Send rate-limited requests with bounded retries
     private async request<T>(url: URL): Promise<T> {
-        return scheduleRequest(async () => {
-            let response: Response;
+        let response: Response;
 
-            try {
-                response = await fetch(url, {
-                    headers: {
-                        "User-Agent": this.userAgent,
-                        Accept: "application/json"
-                    },
-                    signal: AbortSignal.timeout(10000),
-                    redirect: "error"
-                });
-            } catch {
-                throw new MusicBrainzError(
-                    "Unable to connect to MusicBrainz"
-                );
-            }
+        try {
+            response = await requestWithRetry(
+                () => scheduleRequest(
+                    () => fetch(url, {
+                        headers: {
+                            "User-Agent": this.userAgent,
+                            Accept: "application/json"
+                        },
+                        signal: AbortSignal.timeout(10000),
+                        redirect: "error"
+                    })
+                )
+            );
+        } catch {
+            throw new MusicBrainzError(
+                "Unable to connect to MusicBrainz"
+            );
+        }
 
-            if (!response.ok) {
-                throw new MusicBrainzError(
-                    `MusicBrainz request failed: HTTP ${response.status}`,
-                    response.status
-                );
-            }
+        if (!response.ok) {
+            throw new MusicBrainzError(
+                `MusicBrainz request failed: HTTP ${response.status}`,
+                response.status
+            );
+        }
 
-            try {
-                return await response.json() as T;
-            } catch {
-                throw new MusicBrainzError(
-                    "Invalid MusicBrainz response"
-                );
-            }
-        });
+        try {
+            return await response.json() as T;
+        } catch {
+            throw new MusicBrainzError(
+                "Invalid MusicBrainz response"
+            );
+        }
     }
 
     // Check whether a front cover exists

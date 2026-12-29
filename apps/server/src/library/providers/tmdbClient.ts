@@ -4,6 +4,8 @@
  * ainsi que celles des saisons et épisodes.
  */
 
+import { requestWithRetry } from "./metadataHttpClient.js";
+
 const TMDB_API_URL = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_URL = "https://image.tmdb.org/t/p";
 
@@ -153,14 +155,14 @@ export class TmdbClient {
         let response: Response;
 
         try {
-            response = await fetch(url, {
+            response = await requestWithRetry(() => fetch(url, {
                 headers: {
                     Authorization: `Bearer ${this.token}`,
                     Accept: "application/json"
                 },
                 signal: AbortSignal.timeout(10000),
                 redirect: "error"
-            });
+            }));
         } catch {
             throw new TmdbError(
                 "Unable to connect to TMDB"
