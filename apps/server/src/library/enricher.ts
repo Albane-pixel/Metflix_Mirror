@@ -1,27 +1,59 @@
 /**
  * Coordonne l'enrichissement des médias reconnus.
- * Sélectionne le fournisseur externe adapté au type de média
- * et récupère les métadonnées correspondantes.
+ * Récupère les métadonnées depuis les fournisseurs externes,
+ * utilise le cache SQLite et conserve les données disponibles
+ * lorsque les services externes sont inaccessibles.
  */
 
 import { getMediaById } from "../db/mediaRepository.js";
 
-import { TmdbClient } from "./providers/tmdbClient.js";
-import type { TmdbMetadata } from "./providers/tmdbClient.js";
+import {
+    getCachedMetadata,
+    saveCachedMetadata
+} from "../db/metadataRepository.js";
 
-import { MusicBrainzClient } from "./providers/musicBrainzClient.js";
+import {
+    TmdbClient,
+    TmdbError
+} from "./providers/tmdbClient.js";
+
+import type {
+    TmdbMetadata
+} from "./providers/tmdbClient.js";
+
+import {
+    MusicBrainzClient,
+    MusicBrainzError
+} from "./providers/musicBrainzClient.js";
+
 import type {
     MusicBrainzMetadata
 } from "./providers/musicBrainzClient.js";
+
+import {
+    cacheMetadataArtwork
+} from "./artworkCache.js";
+
+const METADATA_CACHE_DURATION =
+    7 * 24 * 60 * 60 * 1000;
 
 export type ExternalMetadata =
     | TmdbMetadata
     | MusicBrainzMetadata;
 
+type Media = NonNullable<
+    ReturnType<typeof getMediaById>
+>;
+
 export interface MetadataConfig {
     tmdbAccessToken: string;
     tmdbLanguage: string;
     musicBrainzContact: string;
+}
+
+export interface EnrichmentOptions {
+    forceRefresh?: boolean;
+    maxAgeMs?: number;
 }
 
 export function getMetadataConfig(): MetadataConfig {
@@ -46,17 +78,11 @@ function createTmdbClient(
     );
 }
 
-// Retrieve external metadata for an existing media item
-export async function enrichMedia(
-    mediaId: number,
-    config: MetadataConfig = getMetadataConfig()
+// Retrieve metadata directly from an external provider
+async function fetchExternalMetadata(
+    media: Media,
+    config: MetadataConfig
 ): Promise<ExternalMetadata | null> {
-    const media = getMediaById(mediaId);
-
-    if (!media) {
-        throw new Error("Media not found");
-    }
-
     switch (media.type) {
         case "movie": {
             const client = createTmdbClient(config);
@@ -185,4 +211,102 @@ export async function enrichMedia(
         default:
             return null;
     }
+}
+
+// Retrieve metadata using the local cache when possible
+export async function enrichMedia(
+    mediaId: number,
+    config: MetadataConfig = getMetadataConfig(),
+    options: EnrichmentOptions = {}
+): Promise<ExternalMetadata | null> {
+    const media = getMediaById(mediaId);
+
+    if (!media) {
+        throw new Error("Media not found");
+    }
+
+    if (media.type === "track") {
+        return null;
+    }
+
+    const cached = getCachedMetadata(mediaId);
+
+    const language = media.type === "album"
+        ? null
+        : config.tmdbLanguage;
+
+    const maxAge =
+        options.maxAgeMs ?? METADATA_CACHE_DURATION;
+
+    if (!Number.isFinite(maxAge) || maxAge < 0) {
+        throw new Error("Invalid metadata cache duration");
+    }
+
+    // Reuse recent metadata without requesting the provider
+    if (
+        cached &&
+        !options.forceRefresh &&
+        cached.language === language &&
+        Date.now() - cached.fetchedAtMs < maxAge
+    ) {
+        return cached.metadata;
+    }
+
+    let metadata: ExternalMetadata | null;
+
+    try {
+        metadata = await fetchExternalMetadata(media, config);
+
+    } catch (error) {
+        // Preserve cached metadata when a provider is unavailable
+        if (
+            cached &&
+            (
+                error instanceof TmdbError ||
+                error instanceof MusicBrainzError
+            )
+        ) {
+            console.warn(
+                `Using cached metadata for media ${mediaId}`
+            );
+
+            return cached.metadata;
+        }
+
+        throw error;
+    }
+
+    if (!metadata) {
+        // Do not remove existing metadata after an unsuccessful search
+        return cached?.metadata ?? null;
+    }
+
+    // Preserve an existing album cover during a temporary outage
+    if (
+        metadata.provider === "musicbrainz" &&
+        metadata.coverArtStatus === "unavailable" &&
+        cached?.metadata.provider === "musicbrainz" &&
+        cached.metadata.externalId === metadata.externalId &&
+        cached.metadata.posterUrl
+    ) {
+        metadata = {
+            ...metadata,
+            posterUrl: cached.metadata.posterUrl,
+            coverArtStatus: cached.metadata.coverArtStatus
+        };
+    }
+
+    saveCachedMetadata(
+        mediaId,
+        metadata,
+        language
+    );
+
+    await cacheMetadataArtwork(
+        mediaId,
+        metadata,
+        options.forceRefresh ?? false
+    );
+
+    return metadata;
 }
