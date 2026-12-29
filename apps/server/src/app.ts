@@ -4,6 +4,7 @@
  */
 
 import express from "express";
+import metadataRoutes from "./api/routes/metadataRoutes.js";
 
 import healthRoutes from "./api/routes/healthRoutes.js";
 import sourceRoutes from "./api/routes/sourceRoutes.js";
@@ -24,6 +25,8 @@ app.use("/api/sources", sourceRoutes);
 app.use("/api/sources", scanRoutes);
 
 // Error handling
+app.use("/api/media", metadataRoutes);
+
 app.use(notFoundHandler);
 app.use(errorHandler);
 

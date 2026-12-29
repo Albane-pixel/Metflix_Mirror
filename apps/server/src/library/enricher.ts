@@ -8,6 +8,11 @@
 import { getMediaById } from "../db/mediaRepository.js";
 
 import {
+    getMetadataSelection,
+    getMetadataOverrides
+} from "../db/metadataCorrectionRepository.js";
+
+import {
     getCachedMetadata,
     saveCachedMetadata
 } from "../db/metadataRepository.js";
@@ -78,46 +83,94 @@ function createTmdbClient(
     );
 }
 
+// Resolve the manually selected series or use automatic recognition
+async function getSeriesExternalId(
+    series: Media,
+    client: TmdbClient
+): Promise<number | null> {
+    const selection = getMetadataSelection(series.id);
+
+    if (selection?.provider === "tmdb") {
+        return Number(selection.externalId);
+    }
+
+    return client.searchSeries(
+        series.title,
+        series.releaseYear
+    );
+}
+
+// Capture the identity used during an asynchronous enrichment
+function getEnrichmentContext(mediaId: number): string {
+    const context: unknown[] = [];
+
+    let media = getMediaById(mediaId);
+
+    for (let level = 0; media && level < 3; level++) {
+        const overrides = getMetadataOverrides(media.id);
+
+        context.push({
+            id: media.id,
+            title: media.title,
+            artist: media.artist,
+            releaseYear: media.releaseYear,
+            selection: getMetadataSelection(media.id),
+            sequenceNumber:
+                overrides.sequenceNumber ?? media.sequenceNumber
+        });
+
+        media = media.parentId === null
+            ? null
+            : getMediaById(media.parentId);
+    }
+
+    return JSON.stringify(context);
+}
+
 // Retrieve metadata directly from an external provider
 async function fetchExternalMetadata(
     media: Media,
     config: MetadataConfig
 ): Promise<ExternalMetadata | null> {
+    const selection = getMetadataSelection(media.id);
+
+    const sequenceNumber =
+        getMetadataOverrides(media.id).sequenceNumber ??
+        media.sequenceNumber;
+
     switch (media.type) {
         case "movie": {
             const client = createTmdbClient(config);
 
-            const externalId = await client.searchMovie(
-                media.title,
-                media.releaseYear
-            );
+            const externalId = selection?.provider === "tmdb"
+                ? Number(selection.externalId)
+                : await client.searchMovie(
+                    media.title,
+                    media.releaseYear
+                );
 
-            if (externalId === null) {
-                return null;
-            }
-
-            return client.getMovieDetails(externalId);
+            return externalId === null
+                ? null
+                : client.getMovieDetails(externalId);
         }
 
         case "series": {
             const client = createTmdbClient(config);
 
-            const externalId = await client.searchSeries(
-                media.title,
-                media.releaseYear
+            const externalId = await getSeriesExternalId(
+                media,
+                client
             );
 
-            if (externalId === null) {
-                return null;
-            }
-
-            return client.getSeriesDetails(externalId);
+            return externalId === null
+                ? null
+                : client.getSeriesDetails(externalId);
         }
 
         case "season": {
             if (
                 media.parentId === null ||
-                media.sequenceNumber === null
+                sequenceNumber === null
             ) {
                 return null;
             }
@@ -130,25 +183,23 @@ async function fetchExternalMetadata(
 
             const client = createTmdbClient(config);
 
-            const externalId = await client.searchSeries(
-                series.title,
-                series.releaseYear
+            const externalId = await getSeriesExternalId(
+                series,
+                client
             );
 
-            if (externalId === null) {
-                return null;
-            }
-
-            return client.getSeasonDetails(
-                externalId,
-                media.sequenceNumber
-            );
+            return externalId === null
+                ? null
+                : client.getSeasonDetails(
+                    externalId,
+                    sequenceNumber
+                );
         }
 
         case "episode": {
             if (
                 media.parentId === null ||
-                media.sequenceNumber === null
+                sequenceNumber === null
             ) {
                 return null;
             }
@@ -158,9 +209,16 @@ async function fetchExternalMetadata(
             if (
                 !season ||
                 season.type !== "season" ||
-                season.parentId === null ||
-                season.sequenceNumber === null
+                season.parentId === null
             ) {
+                return null;
+            }
+
+            const seasonNumber =
+                getMetadataOverrides(season.id).sequenceNumber ??
+                season.sequenceNumber;
+
+            if (seasonNumber === null) {
                 return null;
             }
 
@@ -172,30 +230,34 @@ async function fetchExternalMetadata(
 
             const client = createTmdbClient(config);
 
-            const externalId = await client.searchSeries(
-                series.title,
-                series.releaseYear
+            const externalId = await getSeriesExternalId(
+                series,
+                client
             );
 
-            if (externalId === null) {
-                return null;
-            }
-
-            return client.getEpisodeDetails(
-                externalId,
-                season.sequenceNumber,
-                media.sequenceNumber
-            );
+            return externalId === null
+                ? null
+                : client.getEpisodeDetails(
+                    externalId,
+                    seasonNumber,
+                    sequenceNumber
+                );
         }
 
         case "album": {
-            if (!media.artist) {
-                return null;
-            }
-
             const client = new MusicBrainzClient(
                 config.musicBrainzContact
             );
+
+            if (selection?.provider === "musicbrainz") {
+                return client.getAlbumDetails(
+                    selection.externalId
+                );
+            }
+
+            if (!media.artist) {
+                return null;
+            }
 
             return client.searchAlbum(
                 media.title,
@@ -203,10 +265,6 @@ async function fetchExternalMetadata(
                 media.releaseYear
             );
         }
-
-        case "track":
-            // Track metadata is already extracted from audio tags
-            return null;
 
         default:
             return null;
@@ -252,12 +310,18 @@ export async function enrichMedia(
         return cached.metadata;
     }
 
+    const context = getEnrichmentContext(mediaId);
+
     let metadata: ExternalMetadata | null;
 
     try {
         metadata = await fetchExternalMetadata(media, config);
 
     } catch (error) {
+        if (context !== getEnrichmentContext(mediaId)) {
+            return getCachedMetadata(mediaId)?.metadata ?? null;
+        }
+
         // Preserve cached metadata when a provider is unavailable
         if (
             cached &&
@@ -274,6 +338,11 @@ export async function enrichMedia(
         }
 
         throw error;
+    }
+
+    // Never overwrite a selection changed during enrichment
+    if (context !== getEnrichmentContext(mediaId)) {
+        return getCachedMetadata(mediaId)?.metadata ?? null;
     }
 
     if (!metadata) {

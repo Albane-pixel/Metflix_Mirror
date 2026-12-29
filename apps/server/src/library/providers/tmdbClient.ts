@@ -27,6 +27,15 @@ export interface TmdbMetadata {
     cast: string[];
 }
 
+export interface TmdbCandidate {
+    provider: "tmdb";
+    externalId: number;
+    type: "movie" | "series";
+    title: string;
+    releaseDate: string | null;
+    posterUrl: string | null;
+}
+
 interface TmdbSearchResult {
     id: number;
     title?: string;
@@ -35,6 +44,7 @@ interface TmdbSearchResult {
     original_name?: string;
     release_date?: string;
     first_air_date?: string;
+    poster_path?: string | null;
 }
 
 interface TmdbSearchResponse {
@@ -248,6 +258,68 @@ export class TmdbClient {
         }
 
         return uniqueIds[0] ?? null;
+    }
+
+    public async searchCandidates(
+        type: "movie" | "series",
+        title: string,
+        releaseYear: number | null = null
+    ): Promise<TmdbCandidate[]> {
+        if (!title.trim()) {
+            return [];
+        }
+
+        const parameters: Record<string, string> = {
+            query: title,
+            include_adult: "false"
+        };
+
+        if (releaseYear !== null) {
+            parameters[type === "movie"
+                ? "primary_release_year"
+                : "first_air_date_year"
+            ] = String(releaseYear);
+        }
+
+        const endpoint = type === "movie" ? "movie" : "tv";
+
+        const result = await this.request<TmdbSearchResponse>(
+            `/search/${endpoint}`,
+            parameters
+        );
+
+        if (!Array.isArray(result.results)) {
+            throw new TmdbError("Invalid TMDB search response");
+        }
+
+        const candidates = new Map<number, TmdbCandidate>();
+
+        for (const item of result.results) {
+            const candidateTitle =
+                cleanText(item.title) ??
+                cleanText(item.name);
+
+            if (
+                !candidateTitle ||
+                !Number.isSafeInteger(item.id) ||
+                item.id <= 0
+            ) {
+                continue;
+            }
+
+            candidates.set(item.id, {
+                provider: "tmdb",
+                externalId: item.id,
+                type,
+                title: candidateTitle,
+                releaseDate:
+                    cleanText(item.release_date) ??
+                    cleanText(item.first_air_date),
+                posterUrl: imageUrl(item.poster_path, "w500")
+            });
+        }
+
+        return [...candidates.values()];
     }
 
     public async searchMovie(

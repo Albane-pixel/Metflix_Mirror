@@ -30,6 +30,15 @@ export interface MusicBrainzMetadata {
         | "unavailable";
 }
 
+export interface MusicBrainzCandidate {
+    provider: "musicbrainz";
+    externalId: string;
+    type: "album";
+    title: string;
+    artist: string;
+    releaseDate: string | null;
+}
+
 interface ArtistCredit {
     name: string;
     joinphrase?: string;
@@ -214,6 +223,97 @@ export class MusicBrainzClient {
         );
     }
 
+    public async searchAlbumCandidates(
+        title: string,
+        artist: string | null = null,
+        releaseYear: number | null = null
+    ): Promise<MusicBrainzCandidate[]> {
+        if (!title.trim()) {
+            return [];
+        }
+
+        const url = new URL(
+            `${MUSICBRAINZ_API_URL}/release-group`
+        );
+
+        let query = `releasegroup:"${escapeQuery(title)}"`;
+
+        if (artist?.trim()) {
+            query += ` AND artist:"${escapeQuery(artist)}"`;
+        }
+
+        url.searchParams.set("query", query);
+        url.searchParams.set("fmt", "json");
+        url.searchParams.set("limit", "25");
+
+        const response =
+            await this.request<MusicBrainzSearchResponse>(url);
+
+        if (!Array.isArray(response["release-groups"])) {
+            throw new MusicBrainzError(
+                "Invalid MusicBrainz search response"
+            );
+        }
+
+        const candidates = new Map<string, MusicBrainzCandidate>();
+
+        for (const group of response["release-groups"]) {
+            if (!isValidMbid(group.id) || !group.title) {
+                continue;
+            }
+
+            if (
+                releaseYear !== null &&
+                group["first-release-date"]?.slice(0, 4)
+                    !== String(releaseYear)
+            ) {
+                continue;
+            }
+
+            candidates.set(group.id, {
+                provider: "musicbrainz",
+                externalId: group.id,
+                type: "album",
+                title: group.title,
+                artist: getArtistName(group) || "Unknown Artist",
+                releaseDate: group["first-release-date"] || null
+            });
+        }
+
+        return [...candidates.values()];
+    }
+
+    public async getAlbumDetails(
+        externalId: string
+    ): Promise<MusicBrainzMetadata> {
+        if (!isValidMbid(externalId)) {
+            throw new MusicBrainzError(
+                "Invalid MusicBrainz identifier"
+            );
+        }
+
+        const url = new URL(
+            `${MUSICBRAINZ_API_URL}/release-group/${externalId}`
+        );
+
+        url.searchParams.set("fmt", "json");
+        url.searchParams.set("inc", "artist-credits");
+
+        const album = await this.request<ReleaseGroup>(url);
+
+        if (
+            album.id !== externalId ||
+            typeof album.title !== "string" ||
+            !album.title.trim()
+        ) {
+            throw new MusicBrainzError(
+                "Invalid MusicBrainz album response"
+            );
+        }
+
+        return this.normalizeAlbum(album);
+    }
+
     // Search for an album and retrieve its metadata
     public async searchAlbum(
         title: string,
@@ -285,6 +385,12 @@ export class MusicBrainzClient {
             return null;
         }
 
+        return this.normalizeAlbum(album);
+    }
+
+    private async normalizeAlbum(
+        album: ReleaseGroup
+    ): Promise<MusicBrainzMetadata> {
         let posterUrl: string | null = null;
 
         let coverArtStatus:

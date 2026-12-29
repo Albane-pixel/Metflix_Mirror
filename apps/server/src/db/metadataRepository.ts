@@ -5,6 +5,9 @@
  */
 
 import { getDatabase } from "./database.js";
+import {
+    writeMetadataSelection
+} from "./metadataCorrectionRepository.js";
 
 import type {
     ExternalMetadata
@@ -71,7 +74,8 @@ export function saveCachedMetadata(
     mediaId: number,
     metadata: ExternalMetadata,
     language: string | null,
-    fetchedAtMs = Date.now()
+    fetchedAtMs = Date.now(),
+    manualSelection = false
 ): void {
     const db = getDatabase();
 
@@ -124,6 +128,13 @@ export function saveCachedMetadata(
             metadata.posterUrl,
             metadata.backdropUrl
         );
+
+        if (manualSelection) {
+            writeMetadataSelection(mediaId, {
+                provider: metadata.provider,
+                externalId: String(metadata.externalId)
+            });
+        }
 
         db.exec("COMMIT");
 
