@@ -10,6 +10,7 @@ import sourceRoutes from "./api/routes/sourceRoutes.js";
 import scanRoutes from "./api/routes/scanRoutes.js";
 import metadataRoutes from "./api/routes/metadataRoutes.js";
 import mediaRoutes from "./api/routes/mediaRoutes.js";
+import streamRoutes from "./api/routes/streamRoutes.js";
 
 import {
     notFoundHandler,
@@ -26,6 +27,7 @@ app.use("/api/sources", sourceRoutes);
 app.use("/api/sources", scanRoutes);
 app.use("/api/media", metadataRoutes);
 app.use("/api/media", mediaRoutes);
+app.use("/api/stream", streamRoutes);
 
 // Error handling
 app.use(notFoundHandler);
