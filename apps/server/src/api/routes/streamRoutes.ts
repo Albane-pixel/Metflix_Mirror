@@ -3,6 +3,9 @@
  * Permet la lecture progressive locale et SMB,
  * ainsi que la navigation dans les vidéos grâce
  * aux requêtes HTTP Range.
+ *
+ * Gère les interruptions de lecture, les timeouts,
+ * les erreurs de transmission et l'intégrité du flux.
  */
 
 import { Router } from "express";
@@ -11,6 +14,10 @@ import type {
     Request,
     Response
 } from "express";
+
+import {
+    Readable
+} from "node:stream";
 
 import { pipeline } from "node:stream/promises";
 
@@ -26,6 +33,8 @@ import type {
 
 const router = Router();
 
+const STREAM_READ_TIMEOUT = 15000;
+
 const STREAM_ERROR_STATUS: Record<StreamErrorCode, number> = {
     FILE_NOT_FOUND: 404,
     SOURCE_UNAVAILABLE: 503,
@@ -33,6 +42,184 @@ const STREAM_ERROR_STATUS: Record<StreamErrorCode, number> = {
     INVALID_FILE: 422,
     RANGE_NOT_SATISFIABLE: 416
 };
+
+// Read the next chunk with a timeout
+async function readNextChunk(
+    iterator: AsyncIterator<unknown>,
+    stream: Readable
+): Promise<IteratorResult<unknown>> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+        return await Promise.race([
+            iterator.next(),
+
+            new Promise<never>((_resolve, reject) => {
+                timeout = setTimeout(() => {
+                    const error = new StreamError(
+                        "SOURCE_UNAVAILABLE",
+                        "Media stream read timeout"
+                    );
+
+                    stream.destroy(error);
+
+                    reject(error);
+                }, STREAM_READ_TIMEOUT);
+            })
+        ]);
+    } finally {
+        if (timeout !== undefined) {
+            clearTimeout(timeout);
+        }
+    }
+}
+
+// Validate binary data received from the source
+function validateChunk(value: unknown): Buffer {
+    if (
+        !(value instanceof Uint8Array) ||
+        value.byteLength === 0
+    ) {
+        throw new StreamError(
+            "SOURCE_UNAVAILABLE",
+            "Invalid media stream data"
+        );
+    }
+
+    return Buffer.isBuffer(value)
+        ? value
+        : Buffer.from(value);
+}
+
+// Verify that the stream sends exactly the requested number of bytes
+async function* verifiedChunks(
+    iterator: AsyncIterator<unknown>,
+    stream: Readable,
+    firstChunk: Buffer,
+    expectedLength: number
+): AsyncGenerator<Buffer> {
+    let receivedBytes = firstChunk.length;
+
+    yield firstChunk;
+
+    while (true) {
+        const result = await readNextChunk(
+            iterator,
+            stream
+        );
+
+        if (result.done) {
+            break;
+        }
+
+        const chunk = validateChunk(result.value);
+
+        receivedBytes += chunk.length;
+
+        if (receivedBytes > expectedLength) {
+            throw new StreamError(
+                "SOURCE_UNAVAILABLE",
+                "Media stream exceeds expected length"
+            );
+        }
+
+        yield chunk;
+    }
+
+    if (receivedBytes !== expectedLength) {
+        throw new StreamError(
+            "SOURCE_UNAVAILABLE",
+            "Incomplete media stream"
+        );
+    }
+}
+
+// Transfer the media stream and release resources on interruption
+async function transferMedia(
+    stream: Readable,
+    res: Response,
+    expectedLength: number
+): Promise<void> {
+    const iterator = stream[Symbol.asyncIterator]();
+
+    function disconnect(): void {
+        if (!stream.destroyed) {
+            stream.destroy();
+        }
+    }
+
+    res.once("close", disconnect);
+
+    try {
+        if (res.destroyed || res.writableEnded) {
+            return;
+        }
+
+        // Verify that the source can actually provide data
+        const first = await readNextChunk(
+            iterator,
+            stream
+        );
+
+        if (first.done) {
+            throw new StreamError(
+                "SOURCE_UNAVAILABLE",
+                "Media stream ended unexpectedly"
+            );
+        }
+
+        const firstChunk = validateChunk(
+            first.value
+        );
+
+        if (firstChunk.length > expectedLength) {
+            throw new StreamError(
+                "SOURCE_UNAVAILABLE",
+                "Media stream exceeds expected length"
+            );
+        }
+
+        if (res.destroyed || res.writableEnded) {
+            return;
+        }
+
+        const verifiedStream = Readable.from(
+            verifiedChunks(
+                iterator,
+                stream,
+                firstChunk,
+                expectedLength
+            ),
+            {
+                objectMode: false
+            }
+        );
+
+        // Handle HTTP backpressure and client disconnection
+        await pipeline(verifiedStream, res);
+    } catch (error) {
+        if (error instanceof StreamError) {
+            throw error;
+        }
+
+        throw new StreamError(
+            "SOURCE_UNAVAILABLE",
+            "Unable to read media file"
+        );
+    } finally {
+        res.off("close", disconnect);
+
+        disconnect();
+
+        if (iterator.return) {
+            try {
+                await iterator.return();
+            } catch {
+                // Preserve the original streaming error
+            }
+        }
+    }
+}
 
 // Stream a media file or return its HTTP headers
 async function streamMedia(
@@ -128,8 +315,11 @@ async function streamMedia(
                     end
                 );
 
-                // Automatically handle backpressure and disconnection
-                await pipeline(stream, res);
+                await transferMedia(
+                    stream,
+                    res,
+                    contentLength
+                );
             }
         );
     } catch (error) {
@@ -138,6 +328,7 @@ async function streamMedia(
             return;
         }
 
+        // An HTTP response cannot be replaced after streaming starts
         if (res.headersSent) {
             res.destroy();
             return;

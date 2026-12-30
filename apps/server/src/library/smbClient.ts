@@ -3,6 +3,9 @@
  * Gère les connexions authentifiées et invitées, la navigation
  * dans les dossiers distants et la récupération des informations
  * sur les fichiers.
+ *
+ * Assure également la fermeture des connexions en cas d'erreur
+ * pendant leur établissement ou leur utilisation.
  */
 
 import { Client } from "smb3-client";
@@ -50,13 +53,25 @@ export async function withSmbClient<T>(
         ...authentication
     });
 
-    await client.connect();
+    let result: T;
 
     try {
-        return await operation(client);
-    } finally {
-        await client.close();
+        await client.connect();
+
+        result = await operation(client);
+    } catch (error) {
+        try {
+            await client.close();
+        } catch {
+            // Preserve the original connection or operation error
+        }
+
+        throw error;
     }
+
+    await client.close();
+
+    return result;
 }
 
 export async function listSmbDirectory(
