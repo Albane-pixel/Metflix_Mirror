@@ -1,0 +1,441 @@
+/**
+ * Construit le catalogue multimédia de Metflix.
+ * Organise les films, séries, saisons, épisodes, albums et pistes.
+ * Utilise les métadonnées corrigées et conserve les médias
+ * dont les sources sont temporairement indisponibles.
+ */
+
+import {
+    getCatalogMediaRows,
+    getCatalogFileRows,
+    getCatalogArtworkRows
+} from "../db/catalogRepository.js";
+
+import type {
+    CatalogMediaType,
+    CatalogMediaRow,
+    CatalogPlaybackFile,
+    CatalogAvailability
+} from "../db/catalogRepository.js";
+
+import type {
+    ArtworkKind
+} from "../db/metadataRepository.js";
+
+import {
+    getEffectiveMetadata
+} from "./metadataCorrectionService.js";
+
+interface FileCounts {
+    fileCount: number;
+    availableFileCount: number;
+    unavailableFileCount: number;
+    unknownFileCount: number;
+}
+
+interface CatalogNode extends CatalogMediaRow {
+    files: CatalogPlaybackFile[];
+    children: number[];
+    artwork: Set<ArtworkKind>;
+}
+
+interface CatalogSnapshot {
+    nodes: Map<number, CatalogNode>;
+    counts: Map<number, FileCounts>;
+}
+
+export type CatalogItem =
+    ReturnType<typeof getEffectiveMetadata> &
+    FileCounts & {
+        parentId: number | null;
+        childCount: number;
+        playable: boolean;
+        availability: CatalogAvailability;
+        posterCached: boolean;
+        backdropCached: boolean;
+        files: CatalogPlaybackFile[];
+    };
+
+export interface CatalogSummary {
+    movies: number;
+    series: number;
+    seasons: number;
+    episodes: number;
+    albums: number;
+    tracks: number;
+    playableItems: number;
+    files: number;
+}
+
+export interface CatalogOverview {
+    movies: CatalogItem[];
+    series: CatalogItem[];
+    albums: CatalogItem[];
+    summary: CatalogSummary;
+}
+
+const collator = new Intl.Collator("en", {
+    numeric: true,
+    sensitivity: "base"
+});
+
+// Validate parent-child relationships
+function canContain(
+    parent: CatalogMediaType,
+    child: CatalogMediaType
+): boolean {
+    return (
+        parent === "series" && child === "season"
+    ) || (
+        parent === "season" && child === "episode"
+    ) || (
+        parent === "album" && child === "track"
+    );
+}
+
+// Build a snapshot of the media hierarchy and file availability
+function buildCatalogSnapshot(): CatalogSnapshot {
+    const nodes = new Map<number, CatalogNode>();
+
+    const counts = new Map<number, FileCounts>();
+
+    for (const media of getCatalogMediaRows()) {
+        nodes.set(media.mediaId, {
+            ...media,
+            files: [],
+            children: [],
+            artwork: new Set<ArtworkKind>()
+        });
+    }
+
+    // Associate files with their media
+    for (const row of getCatalogFileRows()) {
+        const { mediaId, ...file } = row;
+
+        nodes.get(mediaId)?.files.push(file);
+    }
+
+    // Build the media hierarchy
+    for (const node of nodes.values()) {
+        if (node.parentId === null) {
+            continue;
+        }
+
+        const parent = nodes.get(node.parentId);
+
+        if (
+            parent &&
+            canContain(parent.type, node.type)
+        ) {
+            parent.children.push(node.mediaId);
+        }
+    }
+
+    // Associate cached artwork
+    for (const artwork of getCatalogArtworkRows()) {
+        nodes.get(artwork.mediaId)
+            ?.artwork.add(artwork.kind);
+    }
+
+    // Count files and propagate availability to parent media
+    function calculateCounts(
+        node: CatalogNode
+    ): FileCounts {
+        const existing = counts.get(node.mediaId);
+
+        if (existing) {
+            return existing;
+        }
+
+        const result: FileCounts = {
+            fileCount: node.files.length,
+            availableFileCount: 0,
+            unavailableFileCount: 0,
+            unknownFileCount: 0
+        };
+
+        for (const file of node.files) {
+            switch (file.availability) {
+                case "available":
+                    result.availableFileCount++;
+                    break;
+
+                case "unavailable":
+                    result.unavailableFileCount++;
+                    break;
+
+                case "unknown":
+                    result.unknownFileCount++;
+                    break;
+            }
+        }
+
+        for (const childId of node.children) {
+            const child = nodes.get(childId);
+
+            if (!child) {
+                continue;
+            }
+
+            const childCounts = calculateCounts(child);
+
+            result.fileCount += childCounts.fileCount;
+
+            result.availableFileCount +=
+                childCounts.availableFileCount;
+
+            result.unavailableFileCount +=
+                childCounts.unavailableFileCount;
+
+            result.unknownFileCount +=
+                childCounts.unknownFileCount;
+        }
+
+        counts.set(node.mediaId, result);
+
+        return result;
+    }
+
+    for (const node of nodes.values()) {
+        calculateCounts(node);
+    }
+
+    return {
+        nodes,
+        counts
+    };
+}
+
+function getAvailability(
+    counts: FileCounts
+): CatalogAvailability {
+    if (counts.availableFileCount > 0) {
+        return "available";
+    }
+
+    if (counts.unknownFileCount > 0) {
+        return "unknown";
+    }
+
+    return "unavailable";
+}
+
+function isVisible(
+    snapshot: CatalogSnapshot,
+    mediaId: number
+): boolean {
+    return (
+        snapshot.counts.get(mediaId)?.fileCount ?? 0
+    ) > 0;
+}
+
+// Convert a catalog node to the format used by clients
+function toCatalogItem(
+    snapshot: CatalogSnapshot,
+    node: CatalogNode
+): CatalogItem | null {
+    const counts = snapshot.counts.get(node.mediaId);
+
+    if (!counts || counts.fileCount === 0) {
+        return null;
+    }
+
+    const metadata = getEffectiveMetadata(node.mediaId);
+
+    return {
+        ...metadata,
+        ...counts,
+
+        parentId: node.parentId,
+
+        childCount: node.children.filter(
+            childId => isVisible(snapshot, childId)
+        ).length,
+
+        playable: node.files.length > 0,
+
+        availability: getAvailability(counts),
+
+        posterCached: node.artwork.has("poster"),
+        backdropCached: node.artwork.has("backdrop"),
+
+        files: node.files
+    };
+}
+
+function compareTitles(
+    first: CatalogItem,
+    second: CatalogItem
+): number {
+    return collator.compare(
+        first.title,
+        second.title
+    ) || first.mediaId - second.mediaId;
+}
+
+function compareSequence(
+    first: CatalogItem,
+    second: CatalogItem
+): number {
+    const firstNumber =
+        first.sequenceNumber ?? Infinity;
+
+    const secondNumber =
+        second.sequenceNumber ?? Infinity;
+
+    if (firstNumber !== secondNumber) {
+        return firstNumber < secondNumber ? -1 : 1;
+    }
+
+    return compareTitles(first, second);
+}
+
+// Count visible media without counting duplicate files as media
+function summarize(
+    snapshot: CatalogSnapshot
+): CatalogSummary {
+    const mediaCounts: Record<CatalogMediaType, number> = {
+        movie: 0,
+        series: 0,
+        season: 0,
+        episode: 0,
+        album: 0,
+        track: 0
+    };
+
+    let files = 0;
+
+    for (const node of snapshot.nodes.values()) {
+        if (!isVisible(snapshot, node.mediaId)) {
+            continue;
+        }
+
+        mediaCounts[node.type]++;
+
+        files += node.files.length;
+    }
+
+    return {
+        movies: mediaCounts.movie,
+        series: mediaCounts.series,
+        seasons: mediaCounts.season,
+        episodes: mediaCounts.episode,
+        albums: mediaCounts.album,
+        tracks: mediaCounts.track,
+
+        playableItems:
+            mediaCounts.movie +
+            mediaCounts.episode +
+            mediaCounts.track,
+
+        files
+    };
+}
+
+// Retrieve the main catalog categories
+export function getCatalogOverview(): CatalogOverview {
+    const snapshot = buildCatalogSnapshot();
+
+    const catalog: CatalogOverview = {
+        movies: [],
+        series: [],
+        albums: [],
+        summary: summarize(snapshot)
+    };
+
+    for (const node of snapshot.nodes.values()) {
+        if (
+            node.type !== "movie" &&
+            node.type !== "series" &&
+            node.type !== "album"
+        ) {
+            continue;
+        }
+
+        const item = toCatalogItem(
+            snapshot,
+            node
+        );
+
+        if (!item) {
+            continue;
+        }
+
+        switch (node.type) {
+            case "movie":
+                catalog.movies.push(item);
+                break;
+
+            case "series":
+                catalog.series.push(item);
+                break;
+
+            case "album":
+                catalog.albums.push(item);
+                break;
+        }
+    }
+
+    catalog.movies.sort(compareTitles);
+    catalog.series.sort(compareTitles);
+    catalog.albums.sort(compareTitles);
+
+    return catalog;
+}
+
+// Retrieve a specific visible media item
+export function getCatalogItemById(
+    mediaId: number
+): CatalogItem | null {
+    const snapshot = buildCatalogSnapshot();
+
+    const node = snapshot.nodes.get(mediaId);
+
+    if (!node) {
+        return null;
+    }
+
+    return toCatalogItem(snapshot, node);
+}
+
+// Retrieve the seasons, episodes or tracks of a parent media item
+export function getCatalogChildren(
+    mediaId: number
+): CatalogItem[] | null {
+    const snapshot = buildCatalogSnapshot();
+
+    const parent = snapshot.nodes.get(mediaId);
+
+    if (
+        !parent ||
+        !isVisible(snapshot, mediaId)
+    ) {
+        return null;
+    }
+
+    const children: CatalogItem[] = [];
+
+    for (const childId of parent.children) {
+        const child = snapshot.nodes.get(childId);
+
+        if (!child) {
+            continue;
+        }
+
+        const item = toCatalogItem(
+            snapshot,
+            child
+        );
+
+        if (item) {
+            children.push(item);
+        }
+    }
+
+    return children.sort(compareSequence);
+}
+
+// Retrieve catalog statistics
+export function getCatalogSummary(): CatalogSummary {
+    return summarize(buildCatalogSnapshot());
+}
