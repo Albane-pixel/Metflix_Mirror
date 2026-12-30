@@ -4,8 +4,8 @@
  * Utilise les métadonnées corrigées et conserve les médias
  * dont les sources sont temporairement indisponibles.
  *
- * Permet également de rechercher et de filtrer les médias
- * selon leurs métadonnées et leur disponibilité.
+ * Permet de rechercher et de filtrer les médias,
+ * de consulter les favoris et le statut de visionnage.
  */
 
 import {
@@ -26,14 +26,24 @@ import type {
 } from "../db/metadataRepository.js";
 
 import {
+    getAllMediaStates
+} from "../db/mediaStateRepository.js";
+
+import type {
+    MediaState
+} from "../db/mediaStateRepository.js";
+
+import {
     getEffectiveMetadata
 } from "./metadataCorrectionService.js";
 
-interface FileCounts {
+interface CatalogCounts {
     fileCount: number;
     availableFileCount: number;
     unavailableFileCount: number;
     unknownFileCount: number;
+    videoCount: number;
+    watchedVideoCount: number;
 }
 
 interface CatalogNode extends CatalogMediaRow {
@@ -44,12 +54,13 @@ interface CatalogNode extends CatalogMediaRow {
 
 interface CatalogSnapshot {
     nodes: Map<number, CatalogNode>;
-    counts: Map<number, FileCounts>;
+    counts: Map<number, CatalogCounts>;
+    states: Map<number, MediaState>;
 }
 
 export type CatalogItem =
     ReturnType<typeof getEffectiveMetadata> &
-    FileCounts & {
+    CatalogCounts & {
         parentId: number | null;
         childCount: number;
         playable: boolean;
@@ -57,6 +68,8 @@ export type CatalogItem =
         posterCached: boolean;
         backdropCached: boolean;
         files: CatalogPlaybackFile[];
+        favorite: boolean;
+        watched: boolean | null;
     };
 
 export interface CatalogSummary {
@@ -85,6 +98,8 @@ export interface CatalogFilters {
     actor?: string;
     year?: number;
     availability?: CatalogAvailability;
+    favorite?: boolean;
+    watched?: boolean;
 }
 
 const collator = new Intl.Collator("en", {
@@ -122,7 +137,9 @@ function canContain(
 function buildCatalogSnapshot(): CatalogSnapshot {
     const nodes = new Map<number, CatalogNode>();
 
-    const counts = new Map<number, FileCounts>();
+    const counts = new Map<number, CatalogCounts>();
+
+    const states = getAllMediaStates();
 
     for (const media of getCatalogMediaRows()) {
         nodes.set(media.mediaId, {
@@ -162,21 +179,34 @@ function buildCatalogSnapshot(): CatalogSnapshot {
             ?.artwork.add(artwork.kind);
     }
 
-    // Count files and propagate availability to parent media
+    // Count files and propagate availability and watched status
     function calculateCounts(
         node: CatalogNode
-    ): FileCounts {
+    ): CatalogCounts {
         const existing = counts.get(node.mediaId);
 
         if (existing) {
             return existing;
         }
 
-        const result: FileCounts = {
+        const isVideo =
+            node.files.length > 0 &&
+            (
+                node.type === "movie" ||
+                node.type === "episode"
+            );
+
+        const isWatched =
+            isVideo &&
+            states.get(node.mediaId)?.watched === true;
+
+        const result: CatalogCounts = {
             fileCount: node.files.length,
             availableFileCount: 0,
             unavailableFileCount: 0,
-            unknownFileCount: 0
+            unknownFileCount: 0,
+            videoCount: isVideo ? 1 : 0,
+            watchedVideoCount: isWatched ? 1 : 0
         };
 
         for (const file of node.files) {
@@ -214,6 +244,12 @@ function buildCatalogSnapshot(): CatalogSnapshot {
 
             result.unknownFileCount +=
                 childCounts.unknownFileCount;
+
+            result.videoCount +=
+                childCounts.videoCount;
+
+            result.watchedVideoCount +=
+                childCounts.watchedVideoCount;
         }
 
         counts.set(node.mediaId, result);
@@ -227,12 +263,13 @@ function buildCatalogSnapshot(): CatalogSnapshot {
 
     return {
         nodes,
-        counts
+        counts,
+        states
     };
 }
 
 function getAvailability(
-    counts: FileCounts
+    counts: CatalogCounts
 ): CatalogAvailability {
     if (counts.availableFileCount > 0) {
         return "available";
@@ -267,6 +304,12 @@ function toCatalogItem(
 
     const metadata = getEffectiveMetadata(node.mediaId);
 
+    const state = snapshot.states.get(node.mediaId);
+
+    const watched = counts.videoCount > 0
+        ? counts.watchedVideoCount === counts.videoCount
+        : null;
+
     return {
         ...metadata,
         ...counts,
@@ -284,7 +327,10 @@ function toCatalogItem(
         posterCached: node.artwork.has("poster"),
         backdropCached: node.artwork.has("backdrop"),
 
-        files: node.files
+        files: node.files,
+
+        favorite: state?.favorite ?? false,
+        watched
     };
 }
 
@@ -377,10 +423,7 @@ export function getCatalogOverview(): CatalogOverview {
             continue;
         }
 
-        const item = toCatalogItem(
-            snapshot,
-            node
-        );
+        const item = toCatalogItem(snapshot, node);
 
         if (!item) {
             continue;
@@ -447,10 +490,7 @@ export function getCatalogChildren(
             continue;
         }
 
-        const item = toCatalogItem(
-            snapshot,
-            child
-        );
+        const item = toCatalogItem(snapshot, child);
 
         if (item) {
             children.push(item);
@@ -506,6 +546,22 @@ export function searchCatalog(
         if (
             filters.availability !== undefined &&
             item.availability !== filters.availability
+        ) {
+            continue;
+        }
+
+        // Filter by favorite status
+        if (
+            filters.favorite !== undefined &&
+            item.favorite !== filters.favorite
+        ) {
+            continue;
+        }
+
+        // Filter by watched status
+        if (
+            filters.watched !== undefined &&
+            item.watched !== filters.watched
         ) {
             continue;
         }

@@ -3,8 +3,8 @@
  * Permet de consulter les médias, leur hiérarchie,
  * leurs statistiques et leurs images mises en cache.
  *
- * Gère également la recherche, le filtrage
- * et la pagination du catalogue.
+ * Gère la recherche, le filtrage, la pagination,
+ * les favoris et le statut de visionnage.
  */
 
 import { Router } from "express";
@@ -35,6 +35,11 @@ import type {
 import {
     getCachedArtwork
 } from "../../db/metadataRepository.js";
+
+import {
+    setMediaFavorite,
+    setMediaWatched
+} from "../../db/mediaStateRepository.js";
 
 const router = Router();
 
@@ -153,6 +158,65 @@ function parseText(
     return value.trim();
 }
 
+// Validate optional boolean query parameters
+function parseBoolean(
+    value: unknown,
+    field: string
+): boolean | undefined {
+    if (value === undefined) {
+        return undefined;
+    }
+
+    if (value === "true") {
+        return true;
+    }
+
+    if (value === "false") {
+        return false;
+    }
+
+    throw new CatalogFilterError(
+        `Invalid ${field} parameter`
+    );
+}
+
+// Validate a boolean value from a JSON body
+function readBooleanBody(
+    req: Request,
+    res: Response,
+    field: "favorite" | "watched"
+): boolean | null {
+    const body: unknown = req.body;
+
+    if (
+        typeof body !== "object" ||
+        body === null ||
+        Array.isArray(body)
+    ) {
+        res.status(400).json({
+            error: "Bad Request",
+            message: `Invalid ${field} value`
+        });
+
+        return null;
+    }
+
+    const values = body as Record<string, unknown>;
+
+    const value = values[field];
+
+    if (typeof value !== "boolean") {
+        res.status(400).json({
+            error: "Bad Request",
+            message: `${field} must be a boolean`
+        });
+
+        return null;
+    }
+
+    return value;
+}
+
 function isMediaType(
     value: string
 ): value is CatalogMediaType {
@@ -186,6 +250,16 @@ function parseCatalogFilters(
         "availability"
     );
 
+    const favorite = parseBoolean(
+        req.query.favorite,
+        "favorite"
+    );
+
+    const watched = parseBoolean(
+        req.query.watched,
+        "watched"
+    );
+
     if (query !== undefined) {
         filters.query = query;
     }
@@ -200,6 +274,14 @@ function parseCatalogFilters(
 
     if (actor !== undefined) {
         filters.actor = actor;
+    }
+
+    if (favorite !== undefined) {
+        filters.favorite = favorite;
+    }
+
+    if (watched !== undefined) {
+        filters.watched = watched;
     }
 
     if (type !== undefined) {
@@ -398,6 +480,84 @@ router.get("/:id/children", (req, res) => {
     }
 
     sendPaginated(req, res, children);
+});
+
+// Update favorite status
+router.put("/:id/favorite", (req, res) => {
+    const mediaId = getMediaId(req, res);
+
+    if (mediaId === null) {
+        return;
+    }
+
+    const favorite = readBooleanBody(
+        req,
+        res,
+        "favorite"
+    );
+
+    if (favorite === null) {
+        return;
+    }
+
+    const media = getCatalogItemById(mediaId);
+
+    if (!media) {
+        sendNotFound(res);
+        return;
+    }
+
+    setMediaFavorite(mediaId, favorite);
+
+    res.status(200).json({
+        mediaId,
+        favorite
+    });
+});
+
+// Update watched status
+router.put("/:id/watched", (req, res) => {
+    const mediaId = getMediaId(req, res);
+
+    if (mediaId === null) {
+        return;
+    }
+
+    const watched = readBooleanBody(
+        req,
+        res,
+        "watched"
+    );
+
+    if (watched === null) {
+        return;
+    }
+
+    const media = getCatalogItemById(mediaId);
+
+    if (!media) {
+        sendNotFound(res);
+        return;
+    }
+
+    if (
+        media.type !== "movie" &&
+        media.type !== "episode"
+    ) {
+        res.status(422).json({
+            error: "Unprocessable Entity",
+            message: "Watched status can only be modified for movies and episodes"
+        });
+
+        return;
+    }
+
+    setMediaWatched(mediaId, watched);
+
+    res.status(200).json({
+        mediaId,
+        watched
+    });
 });
 
 // Serve locally cached artwork
