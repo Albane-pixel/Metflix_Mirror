@@ -3,6 +3,9 @@
  * Organise les films, séries, saisons, épisodes, albums et pistes.
  * Utilise les métadonnées corrigées et conserve les médias
  * dont les sources sont temporairement indisponibles.
+ *
+ * Permet également de rechercher et de filtrer les médias
+ * selon leurs métadonnées et leur disponibilité.
  */
 
 import {
@@ -74,10 +77,32 @@ export interface CatalogOverview {
     summary: CatalogSummary;
 }
 
+export interface CatalogFilters {
+    query?: string;
+    type?: CatalogMediaType;
+    genre?: string;
+    artist?: string;
+    actor?: string;
+    year?: number;
+    availability?: CatalogAvailability;
+}
+
 const collator = new Intl.Collator("en", {
     numeric: true,
     sensitivity: "base"
 });
+
+// Normalize text for case-insensitive and accent-insensitive searches
+function normalizeSearchText(
+    value: string | null | undefined
+): string {
+    return (value ?? "")
+        .normalize("NFD")
+        .replace(/\p{M}/gu, "")
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim();
+}
 
 // Validate parent-child relationships
 function canContain(
@@ -438,4 +463,118 @@ export function getCatalogChildren(
 // Retrieve catalog statistics
 export function getCatalogSummary(): CatalogSummary {
     return summarize(buildCatalogSnapshot());
+}
+
+// Search and filter visible media
+export function searchCatalog(
+    filters: CatalogFilters = {}
+): CatalogItem[] {
+    const snapshot = buildCatalogSnapshot();
+
+    const results: CatalogItem[] = [];
+
+    const searchTerms = normalizeSearchText(filters.query)
+        .split(" ")
+        .filter(Boolean);
+
+    const genre = normalizeSearchText(filters.genre);
+
+    const artist = normalizeSearchText(filters.artist);
+
+    const actor = normalizeSearchText(filters.actor);
+
+    for (const node of snapshot.nodes.values()) {
+        if (!isVisible(snapshot, node.mediaId)) {
+            continue;
+        }
+
+        // Filter by media type
+        if (
+            filters.type !== undefined &&
+            node.type !== filters.type
+        ) {
+            continue;
+        }
+
+        const item = toCatalogItem(snapshot, node);
+
+        if (!item) {
+            continue;
+        }
+
+        // Filter by availability
+        if (
+            filters.availability !== undefined &&
+            item.availability !== filters.availability
+        ) {
+            continue;
+        }
+
+        // Prefer the effective release date, including corrections
+        const dateYear = /^(\d{4})(?:-|$)/.exec(
+            item.releaseDate ?? ""
+        );
+
+        const releaseYear = dateYear
+            ? Number(dateYear[1])
+            : item.releaseYear;
+
+        // Filter by release year
+        if (
+            filters.year !== undefined &&
+            releaseYear !== filters.year
+        ) {
+            continue;
+        }
+
+        // Filter by genre
+        if (
+            genre &&
+            !item.genres.some(
+                value => normalizeSearchText(value) === genre
+            )
+        ) {
+            continue;
+        }
+
+        // Filter by artist
+        if (
+            artist &&
+            !normalizeSearchText(item.artist).includes(artist)
+        ) {
+            continue;
+        }
+
+        // Filter by actor
+        if (
+            actor &&
+            !item.cast.some(
+                value => normalizeSearchText(value).includes(actor)
+            )
+        ) {
+            continue;
+        }
+
+        // Search titles, artists, genres and actors
+        const searchableFields = [
+            item.title,
+            item.artist,
+            ...item.genres,
+            ...item.cast
+        ].map(normalizeSearchText);
+
+        const matchesQuery = searchTerms.every(
+            term => searchableFields.some(
+                field => field.includes(term)
+            )
+        );
+
+        if (!matchesQuery) {
+            continue;
+        }
+
+        results.push(item);
+    }
+
+    return results.sort(compareTitles);
 }

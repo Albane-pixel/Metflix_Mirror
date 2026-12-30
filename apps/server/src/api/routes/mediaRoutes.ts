@@ -2,6 +2,9 @@
  * Expose le catalogue multimédia via une API REST.
  * Permet de consulter les médias, leur hiérarchie,
  * leurs statistiques et leurs images mises en cache.
+ *
+ * Gère également la recherche, le filtrage
+ * et la pagination du catalogue.
  */
 
 import { Router } from "express";
@@ -15,12 +18,19 @@ import {
     getCatalogOverview,
     getCatalogSummary,
     getCatalogItemById,
-    getCatalogChildren
+    getCatalogChildren,
+    searchCatalog
 } from "../../library/catalogService.js";
 
 import type {
-    CatalogItem
+    CatalogItem,
+    CatalogFilters
 } from "../../library/catalogService.js";
+
+import type {
+    CatalogMediaType,
+    CatalogAvailability
+} from "../../db/catalogRepository.js";
 
 import {
     getCachedArtwork
@@ -30,11 +40,29 @@ const router = Router();
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
+const MAX_SEARCH_LENGTH = 200;
 
-type CatalogCategory =
-    | "movies"
-    | "series"
-    | "albums";
+const MEDIA_TYPES: readonly CatalogMediaType[] = [
+    "movie",
+    "series",
+    "season",
+    "episode",
+    "album",
+    "track"
+];
+
+const AVAILABILITY_VALUES: readonly CatalogAvailability[] = [
+    "available",
+    "unavailable",
+    "unknown"
+];
+
+class CatalogFilterError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "CatalogFilterError";
+    }
+}
 
 // Prefer local artwork URLs when images are cached
 function toResponse(item: CatalogItem) {
@@ -103,6 +131,127 @@ function parseInteger(
     return number;
 }
 
+// Validate optional text query parameters
+function parseText(
+    value: unknown,
+    field: string
+): string | undefined {
+    if (value === undefined) {
+        return undefined;
+    }
+
+    if (
+        typeof value !== "string" ||
+        !value.trim() ||
+        value.length > MAX_SEARCH_LENGTH
+    ) {
+        throw new CatalogFilterError(
+            `Invalid ${field} parameter`
+        );
+    }
+
+    return value.trim();
+}
+
+function isMediaType(
+    value: string
+): value is CatalogMediaType {
+    return MEDIA_TYPES.some(type => type === value);
+}
+
+function isAvailability(
+    value: string
+): value is CatalogAvailability {
+    return AVAILABILITY_VALUES.some(
+        availability => availability === value
+    );
+}
+
+// Parse and validate catalog filters
+function parseCatalogFilters(
+    req: Request,
+    fixedType?: CatalogMediaType
+): CatalogFilters {
+    const filters: CatalogFilters = {};
+
+    const query = parseText(req.query.query, "query");
+    const genre = parseText(req.query.genre, "genre");
+    const artist = parseText(req.query.artist, "artist");
+    const actor = parseText(req.query.actor, "actor");
+
+    const type = parseText(req.query.type, "type");
+
+    const availability = parseText(
+        req.query.availability,
+        "availability"
+    );
+
+    if (query !== undefined) {
+        filters.query = query;
+    }
+
+    if (genre !== undefined) {
+        filters.genre = genre;
+    }
+
+    if (artist !== undefined) {
+        filters.artist = artist;
+    }
+
+    if (actor !== undefined) {
+        filters.actor = actor;
+    }
+
+    if (type !== undefined) {
+        if (!isMediaType(type)) {
+            throw new CatalogFilterError(
+                "Invalid media type"
+            );
+        }
+
+        if (fixedType !== undefined && type !== fixedType) {
+            throw new CatalogFilterError(
+                "Media type does not match the catalog category"
+            );
+        }
+
+        filters.type = type;
+    }
+
+    if (fixedType !== undefined) {
+        filters.type = fixedType;
+    }
+
+    if (availability !== undefined) {
+        if (!isAvailability(availability)) {
+            throw new CatalogFilterError(
+                "Invalid availability"
+            );
+        }
+
+        filters.availability = availability;
+    }
+
+    if (req.query.year !== undefined) {
+        const year = parseInteger(
+            req.query.year,
+            0,
+            1,
+            9999
+        );
+
+        if (year === null) {
+            throw new CatalogFilterError(
+                "Invalid release year"
+            );
+        }
+
+        filters.year = year;
+    }
+
+    return filters;
+}
+
 function sendNotFound(res: Response): void {
     res.status(404).json({
         error: "Not Found",
@@ -150,18 +299,32 @@ function sendPaginated(
     });
 }
 
-function sendCategory(
+// Search and return filtered catalog results
+function sendSearchResults(
     req: Request,
     res: Response,
-    category: CatalogCategory
+    fixedType?: CatalogMediaType
 ): void {
-    const catalog = getCatalogOverview();
+    let filters: CatalogFilters;
 
-    sendPaginated(
-        req,
-        res,
-        catalog[category]
-    );
+    try {
+        filters = parseCatalogFilters(req, fixedType);
+    } catch (error) {
+        if (error instanceof CatalogFilterError) {
+            res.status(400).json({
+                error: "Bad Request",
+                message: error.message
+            });
+
+            return;
+        }
+
+        throw error;
+    }
+
+    const items = searchCatalog(filters);
+
+    sendPaginated(req, res, items);
 }
 
 // Retrieve the entire catalog
@@ -181,19 +344,24 @@ router.get("/summary", (_req, res) => {
     res.json(getCatalogSummary());
 });
 
-// Retrieve movies
+// Search all media types
+router.get("/search", (req, res) => {
+    sendSearchResults(req, res);
+});
+
+// Retrieve and filter movies
 router.get("/movies", (req, res) => {
-    sendCategory(req, res, "movies");
+    sendSearchResults(req, res, "movie");
 });
 
-// Retrieve TV series
+// Retrieve and filter TV series
 router.get("/series", (req, res) => {
-    sendCategory(req, res, "series");
+    sendSearchResults(req, res, "series");
 });
 
-// Retrieve albums
+// Retrieve and filter albums
 router.get("/albums", (req, res) => {
-    sendCategory(req, res, "albums");
+    sendSearchResults(req, res, "album");
 });
 
 // Retrieve a specific media item
