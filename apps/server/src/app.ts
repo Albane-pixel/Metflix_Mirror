@@ -4,11 +4,12 @@
  */
 
 import express from "express";
-import metadataRoutes from "./api/routes/metadataRoutes.js";
 
 import healthRoutes from "./api/routes/healthRoutes.js";
 import sourceRoutes from "./api/routes/sourceRoutes.js";
 import scanRoutes from "./api/routes/scanRoutes.js";
+import metadataRoutes from "./api/routes/metadataRoutes.js";
+import mediaRoutes from "./api/routes/mediaRoutes.js";
 
 import {
     notFoundHandler,
@@ -23,10 +24,10 @@ app.use(express.json());
 app.use(healthRoutes);
 app.use("/api/sources", sourceRoutes);
 app.use("/api/sources", scanRoutes);
+app.use("/api/media", metadataRoutes);
+app.use("/api/media", mediaRoutes);
 
 // Error handling
-app.use("/api/media", metadataRoutes);
-
 app.use(notFoundHandler);
 app.use(errorHandler);
 
