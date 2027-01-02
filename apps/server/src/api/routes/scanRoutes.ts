@@ -1,7 +1,7 @@
 /**
  * Définit les endpoints REST permettant de déclencher
  * les scans initiaux et incrémentaux des sources multimédias,
- * suivis de la reconnaissance des films, séries et musiques.
+ * suivis de la reconnaissance et de l'enrichissement des médias.
  */
 
 import { Router } from "express";
@@ -13,6 +13,11 @@ import { getAllSources } from "../../db/sourceRepository.js";
 import {
     recognizeSourceMedia
 } from "../../library/recognitionService.js";
+
+import {
+    enrichSourceMedia,
+    MetadataEnrichmentError
+} from "../../library/enrichmentService.js";
 
 const router = Router();
 
@@ -42,6 +47,28 @@ async function recognizeAfterScan(sourceId: number) {
     }
 }
 
+async function enrichAfterScan(sourceId: number) {
+    try {
+        return await enrichSourceMedia(sourceId);
+
+    } catch (error) {
+        if (
+            error instanceof MetadataEnrichmentError &&
+            error.code === "ENRICHMENT_IN_PROGRESS"
+        ) {
+            return {
+                status: "in_progress",
+                message: "Metadata enrichment already in progress"
+            };
+        }
+
+        return {
+            status: "failed",
+            message: "Media enrichment failed"
+        };
+    }
+}
+
 // Scan all media sources
 router.post("/scan", async (_req, res) => {
     const sources = getAllSources();
@@ -51,11 +78,24 @@ router.post("/scan", async (_req, res) => {
         try {
             const result = await scanSource(source.id);
 
+            const recognition = await recognizeAfterScan(
+                source.id
+            );
+
+            const enrichment = recognition.status === "failed"
+                ? {
+                    status: "skipped",
+                    message: "Media recognition failed"
+                }
+                : await enrichAfterScan(source.id);
+
             results.push({
                 status: "completed",
                 ...result,
-                recognition: await recognizeAfterScan(source.id)
+                recognition,
+                enrichment
             });
+
         } catch (error) {
             results.push({
                 sourceId: source.id,
@@ -119,10 +159,21 @@ router.post("/:id/scan", async (req, res, next) => {
             { confirmEmptySource }
         );
 
+        const recognition = await recognizeAfterScan(id);
+
+        const enrichment = recognition.status === "failed"
+            ? {
+                status: "skipped",
+                message: "Media recognition failed"
+            }
+            : await enrichAfterScan(id);
+
         res.status(200).json({
             ...result,
-            recognition: await recognizeAfterScan(id)
+            recognition,
+            enrichment
         });
+
     } catch (error) {
         if (error instanceof ScanError) {
             res.status(SCAN_ERROR_STATUS[error.code]).json({
